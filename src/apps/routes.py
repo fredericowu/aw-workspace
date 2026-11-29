@@ -421,13 +421,15 @@ def _limits_not_enforced_apps(runtime) -> list[dict]:
     """Running Tier-2 apps that started WITHOUT resource limits because the engine cannot
     enforce them (``ContainerSupervisor.limits_dropped``).
 
-    SET: a start dropped a memory/cpu/pids limit — the engine's ``info()`` said it cannot
+    SET: a start dropped (recorded as a label on the container, so every worker sees it) a memory/cpu/pids limit — the engine's ``info()`` said it cannot
     enforce it, or it refused with a missing-controller error and the retry without limits
-    worked. CLEAR: a later start kept every limit, or the container was stopped.
+    worked. CLEAR: the container was recreated with every limit kept, or removed.
     GATE: doctor only — the app is up, so this must not flip ``/api/health`` to degraded.
     """
-    dropped = getattr(getattr(runtime, "containers", None), "limits_dropped", None)
-    if not isinstance(dropped, dict):
+    containers = getattr(runtime, "containers", None)
+    try:
+        dropped = containers.limits_dropped() if containers is not None else {}
+    except Exception:  # noqa: BLE001 — doctor must not fail on an unreadable engine
         return []
     return [{"app": app_id, "limits": list(kinds),
              "detail": "resource limits not enforced on this engine"}

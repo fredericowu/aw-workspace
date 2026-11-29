@@ -16,6 +16,9 @@ class _Obj:
     id = "id-fake"
     status = "running"
 
+    def __init__(self, labels=None):
+        self.attrs = {"Config": {"Labels": labels or {}}}
+
     def reload(self): pass
     def remove(self, force=False): pass
 
@@ -26,6 +29,8 @@ class _Containers:
 
     def get(self, name):
         from docker.errors import NotFound
+        if name in self._c.live:
+            return self._c.live[name]
         raise NotFound("no such container")
 
     def run(self, image, **kwargs):
@@ -34,7 +39,9 @@ class _Containers:
             err = self._c.fail(kwargs)
             if err:
                 raise err
-        return _Obj()
+        obj = _Obj(kwargs.get("labels"))
+        self._c.live[kwargs["name"]] = obj
+        return obj
 
 
 class _Images:
@@ -47,6 +54,7 @@ class _Client:
         self.containers = _Containers(self)
         self.images = _Images()
         self.runs: list[dict] = []
+        self.live: dict = {}
         self._info = info if info is not None else {}
         self.fail = fail
 
@@ -71,7 +79,7 @@ def test_limits_kept_when_engine_enforces_them(monkeypatch):
     run = client.runs[0]
     assert run["mem_limit"] == "4096m" and run["nano_cpus"] == 2_000_000_000
     assert "pids_limit" not in run
-    assert s.limits_dropped == {}
+    assert s.limits_dropped() == {}
 
 
 def test_limits_dropped_when_engine_reports_no_control(monkeypatch):
@@ -82,25 +90,31 @@ def test_limits_dropped_when_engine_reports_no_control(monkeypatch):
     run = client.runs[0]
     assert "mem_limit" not in run and "nano_cpus" not in run
     assert run["pids_limit"] == UNLIMITED_PIDS
-    assert s.limits_dropped == {"kali": ["cpu", "memory"]}
+    assert s.limits_dropped() == {"kali": ["cpu", "memory"]}
 
 
-def test_doctor_marker_clears_when_a_later_start_keeps_limits(monkeypatch):
+def test_restart_reprobes_engine_without_touching_any_cache(monkeypatch):
+    """Engine regains support between starts: the next start sends the limit
+    again and the doctor marker is gone (no private state reset by the test)."""
     client = _Client(info={"MemoryLimit": False})
     s = _sup(monkeypatch, client)
     s.start("kali")
-    assert "kali" in s.limits_dropped
-    s._engine_limits_cache = set()          # engine fixed
-    s.start("kali")
-    assert s.limits_dropped == {}
-
-
-def test_marker_clears_on_stop(monkeypatch):
-    client = _Client(info={"MemoryLimit": False})
-    s = _sup(monkeypatch, client)
-    s.start("kali")
+    assert "mem_limit" not in client.runs[0] and "kali" in s.limits_dropped()
     s.stop("kali")
-    assert s.limits_dropped == {}
+    client.live.clear()
+    client._info = {"MemoryLimit": True}
+    s.start("kali")
+    assert client.runs[1]["mem_limit"] == "4096m"
+    assert s.limits_dropped() == {}
+
+
+def test_dropped_limits_visible_to_another_supervisor_sharing_the_engine(monkeypatch):
+    """Doctor may run on a worker that never started the app."""
+    client = _Client(info={"MemoryLimit": False})
+    starter = _sup(monkeypatch, client)
+    starter.start("kali")
+    other = _sup(monkeypatch, client)
+    assert other.limits_dropped() == {"kali": ["memory"]}
 
 
 def test_lying_engine_gets_one_retry_without_limits(monkeypatch):
@@ -116,7 +130,7 @@ def test_lying_engine_gets_one_retry_without_limits(monkeypatch):
     s.start("kali")
     assert len(client.runs) == 2
     assert "mem_limit" not in client.runs[1] and client.runs[1]["pids_limit"] == UNLIMITED_PIDS
-    assert s.limits_dropped["kali"] == ["cpu", "memory"]
+    assert s.limits_dropped()["kali"] == ["cpu", "memory"]
 
 
 def test_info_failure_is_trusted_not_fatal(monkeypatch):
@@ -142,7 +156,7 @@ def test_other_engine_failure_becomes_a_readable_container_error(monkeypatch):
 def test_limits_not_enforced_doctor_section(monkeypatch):
     from types import SimpleNamespace
     from src.apps.routes import _limits_not_enforced_apps
-    rt = SimpleNamespace(containers=SimpleNamespace(limits_dropped={"kali": ["memory"]}))
+    rt = SimpleNamespace(containers=SimpleNamespace(limits_dropped=lambda: {"kali": ["memory"]}))
     assert _limits_not_enforced_apps(rt) == [
         {"app": "kali", "limits": ["memory"],
          "detail": "resource limits not enforced on this engine"}]

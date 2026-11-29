@@ -515,6 +515,9 @@ _LIMIT_INFO_KEYS = {"memory": "MemoryLimit", "cpu": "CpuCfsQuota", "pids": "Pids
 #: "unlimited" for both docker and podman (0 is "unset" on docker).
 UNLIMITED_PIDS = -1
 
+#: Container label naming the limit kinds a start had to drop (comma-separated).
+LIMITS_DROPPED_LABEL = "aw.limits-dropped"
+
 #: Engine start errors that mean "a cgroup controller is missing", i.e. a
 #: retry without limits can succeed. Matches crun's wording.
 _CGROUP_ERROR_RE = re.compile(
@@ -708,11 +711,6 @@ class ContainerSupervisor:
         self._create_client = None  # ditto — see _docker_for_create
         self._containers: dict[str, _Container] = {}
         self._engine_arch_cache: str | None = None  # memoized — see _engine_arch
-        self._engine_limits_cache: set[str] | None = None  # see _engine_missing_limits
-        #: container key -> limit kinds dropped on its LAST start. SET when a
-        #: start drops a limit, CLEARED when a later start keeps them all or the
-        #: container is stopped. Read by ``degradations.limit_rows``.
-        self.limits_dropped: dict[str, list[str]] = {}
 
     @property
     def available(self) -> bool:
@@ -1224,21 +1222,22 @@ class ContainerSupervisor:
         log.info("apps: started container %s id=%s", c.name, c.container_id)
         return self.status(app_id)
 
-    def _engine_missing_limits(self, client) -> set[str]:
-        """Limit kinds the engine reports it cannot enforce (cached per client).
+    @staticmethod
+    def _engine_missing_limits(client) -> set[str]:
+        """Limit kinds the engine reports it cannot enforce, probed on EVERY start.
 
-        Fails open to "none missing": an engine whose ``info()`` errors or does
-        not report the flags is trusted, and the error-text retry in
-        :meth:`_run_container` is the backstop for one that lies.
+        Not cached: an engine fixed after the first probe (a Windows distro that
+        gained cgroup delegation) must get its limits back on the next start.
+        Fails open to "none missing": an ``info()`` that errors or omits the
+        flags is trusted, and the error-text retry in :meth:`_run_container` is
+        the backstop for an engine that lies.
         """
-        if self._engine_limits_cache is None:
-            try:
-                self._engine_limits_cache = unenforceable_limits(client.info())
-            except Exception as exc:  # noqa: BLE001 — best-effort probe
-                log.warning("apps: engine info() failed (%s) — assuming limits "
-                            "are enforceable", exc)
-                return set()
-        return self._engine_limits_cache
+        try:
+            return unenforceable_limits(client.info())
+        except Exception as exc:  # noqa: BLE001 — best-effort probe
+            log.warning("apps: engine info() failed (%s) — assuming limits "
+                        "are enforceable", exc)
+            return set()
 
     def _run_container(self, client, c, ref: str, kwargs: dict):
         """``containers.run`` with the cgroup safety net and a readable error.
@@ -1250,8 +1249,13 @@ class ContainerSupervisor:
         3. Any remaining engine failure becomes a ``ContainerError`` whose first
            line names the app and carries the engine's own message, not the
            ``500 Server Error ... for url`` wrapper.
+
+        What was dropped is recorded as a container LABEL (``LIMITS_DROPPED_LABEL``)
+        so every worker's doctor sees it, not just the one that started the app.
         """
         dropped = _drop_limits(kwargs, self._engine_missing_limits(client))
+        if dropped:
+            kwargs.setdefault("labels", {})[LIMITS_DROPPED_LABEL] = ",".join(sorted(dropped))
         try:
             try:
                 container = client.containers.run(ref, **kwargs)
@@ -1262,6 +1266,7 @@ class ContainerSupervisor:
                             "controller (%s) — retrying without resource limits",
                             c.name, _engine_message(exc))
                 dropped |= _drop_limits(kwargs, {"memory", "cpu", "pids"})
+                kwargs.setdefault("labels", {})[LIMITS_DROPPED_LABEL] = ",".join(sorted(dropped))
                 try:  # a failed create can leave the name taken
                     _discard(client.containers.get(c.name), c.name)
                 except Exception:  # noqa: BLE001 — NotFound is the normal case
@@ -1277,12 +1282,32 @@ class ContainerSupervisor:
                 f"The container engine refused to start {c.app_id}: "
                 f"{_engine_message(exc)}") from exc
         if dropped:
-            self.limits_dropped[c.app_id] = sorted(dropped)
             log.warning("apps: %s started WITHOUT %s limit(s) — this engine cannot "
                         "enforce them", c.name, "/".join(sorted(dropped)))
-        else:
-            self.limits_dropped.pop(c.app_id, None)
         return container
+
+    def limits_dropped(self) -> dict[str, list[str]]:
+        """``app_id -> limit kinds`` for RUNNING containers started without limits.
+
+        Read off the live container's label, so it is correct on any worker and
+        clears by itself when the container is recreated with its limits intact
+        or removed.
+        """
+        if not self.available:
+            return {}
+        out: dict[str, list[str]] = {}
+        client = self._docker()
+        for key, c in self.registered():
+            try:
+                obj = client.containers.get(c.name)
+                labels = (getattr(obj, "attrs", None) or {}).get("Config", {}).get("Labels") \
+                    or getattr(obj, "labels", None) or {}
+                value = labels.get(LIMITS_DROPPED_LABEL)
+                if value and getattr(obj, "status", "running") == "running":
+                    out[key] = value.split(",")
+            except Exception:  # noqa: BLE001 — one unreadable container must not hide the rest
+                continue
+        return out
 
     def stop(self, app_id: str) -> dict:
         c = self._require(app_id)
@@ -1295,7 +1320,6 @@ class ContainerSupervisor:
         except NotFound:
             pass
         c.container_id = None
-        self.limits_dropped.pop(app_id, None)
         return {"container": c.name, "running": False}
 
     # ---- workspace-identity drift ----------------------------------------
