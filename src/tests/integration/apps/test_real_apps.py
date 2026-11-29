@@ -35,7 +35,7 @@ def _async(coro):
 
 
 def _patch_installers(rt, calls):
-    def run_installer(package_dir, script):
+    def run_installer(package_dir, script, **_kw):
         calls.append(("install", script))
         return f"ran {script}"
 
