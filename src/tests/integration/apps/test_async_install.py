@@ -35,7 +35,7 @@ def _app():
     app = FastAPI()
     runtime = register_apps_routes(app)
     app.dependency_overrides[require_identity] = lambda: {"sub": "test"}
-    runtime.commands.run_installer = lambda package_dir, script: f"ran {script}"
+    runtime.commands.run_installer = lambda package_dir, script, **_kw: f"ran {script}"
     runtime.commands.run_revert = lambda package_dir, script: f"reverted {script}"
     # local mirror writes to the real Postgres AppInstall table — not what
     # these tests exercise (routes.py's async job-tracking), so no-op it.

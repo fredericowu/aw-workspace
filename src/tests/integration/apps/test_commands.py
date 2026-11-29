@@ -633,7 +633,7 @@ def test_heal_second_call_for_same_cli_returns_immediately_while_first_is_in_fli
     started = threading.Event()
     release = threading.Event()
 
-    def fake_run_installer(package_dir, installer):
+    def fake_run_installer(package_dir, installer, **_kw):
         calls.append(1)
         started.set()
         assert release.wait(timeout=5), "test setup: release was never signalled"
