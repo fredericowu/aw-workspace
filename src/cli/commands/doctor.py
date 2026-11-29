@@ -58,6 +58,7 @@ def run(args: list[str]) -> int:
     problems += _knowledge_mirrors(report.get("knowledge_mirrors") or [])
     problems += _emulated_apps(report.get("emulated_apps") or [])
     problems += _image_fallback_apps(report.get("image_fallback_apps") or [])
+    problems += _limits_not_enforced(report.get("limits_not_enforced_apps") or [])
     problems += _activation_audit(report.get("activation_audit") or {})
     _host_power(report.get("host_power") or {})
     problems += _mcp(report.get("mcp") or {})
@@ -234,6 +235,20 @@ def _image_fallback_apps(rows: list) -> int:
     print(f"Image fallback — {len(rows)} app(s) not running their versioned image")
     for row in rows:
         print(f"  ✗ {row['app']} ({row.get('image', '?')}): {row.get('detail', '')}")
+    return len(rows)
+
+
+def _limits_not_enforced(rows: list) -> int:
+    """Apps running without the memory/cpu/pids limits their manifest asked for."""
+    if not rows:
+        return 0
+    print()
+    print(f"Resource limits — {len(rows)} app(s) running UNLIMITED: the container "
+          f"engine cannot enforce them")
+    for row in rows:
+        print(f"  ✗ {row['app']}: no {'/'.join(row.get('limits') or [])} limit")
+    print("      the engine lacks cgroup controller delegation (e.g. a Windows "
+          "bundled engine started before the cgroup fix); update/restart the engine")
     return len(rows)
 
 

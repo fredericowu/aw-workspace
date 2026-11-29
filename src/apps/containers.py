@@ -503,6 +503,60 @@ def _resource_kwargs(resources: dict | None) -> dict:
     return kwargs
 
 
+#: Docker-API ``/info`` flags -> the limit kinds they gate. Podman's compat
+#: endpoint reports the same keys; a key the engine does not report at all is
+#: treated as "enforced" (we only drop on an explicit ``False``).
+_LIMIT_INFO_KEYS = {"memory": "MemoryLimit", "cpu": "CpuCfsQuota", "pids": "PidsLimit"}
+
+#: ``pids_limit`` meaning "no limit" through the Docker API. podman applies its
+#: own default of 2048 to a container that sends none, and that default needs
+#: the ``pids`` controller — absent on an engine without cgroup delegation, so
+#: even a container with NO limits fails to start there. -1 is the documented
+#: "unlimited" for both docker and podman (0 is "unset" on docker).
+UNLIMITED_PIDS = -1
+
+#: Engine start errors that mean "a cgroup controller is missing", i.e. a
+#: retry without limits can succeed. Matches crun's wording.
+_CGROUP_ERROR_RE = re.compile(
+    r"(open (memory|cpu|pids)[.\w]* for writing|controller \S+ is not available"
+    r"|cgroup.*(controller|delegat))", re.IGNORECASE)
+
+
+def unenforceable_limits(info: dict | None) -> set[str]:
+    """Limit kinds (``memory``/``cpu``/``pids``) the engine says it cannot enforce."""
+    info = info or {}
+    return {kind for kind, key in _LIMIT_INFO_KEYS.items() if info.get(key) is False}
+
+
+def _drop_limits(kwargs: dict, kinds: set[str]) -> set[str]:
+    """Remove limits of ``kinds`` from ``kwargs`` in place.
+
+    Returns the kinds that were actually present (what the operator lost).
+    ``pids`` is replaced by an explicit unlimited value rather than removed,
+    because omitting it makes the engine apply its own default limit.
+    """
+    dropped: set[str] = set()
+    if "memory" in kinds and kwargs.pop("mem_limit", None) is not None:
+        dropped.add("memory")
+    if "cpu" in kinds and kwargs.pop("nano_cpus", None) is not None:
+        dropped.add("cpu")
+    if "pids" in kinds:
+        if kwargs.get("pids_limit") not in (None, UNLIMITED_PIDS):
+            dropped.add("pids")
+        kwargs["pids_limit"] = UNLIMITED_PIDS
+    return dropped
+
+
+def _engine_message(exc: Exception) -> str:
+    """The engine's own explanation, without docker-py's HTTP wrapper."""
+    explanation = getattr(exc, "explanation", None)
+    if explanation:
+        return str(explanation).strip()
+    text = str(exc)
+    m = re.search(r'"message":\s*"([^"]+)"', text)
+    return (m.group(1) if m else text).strip()
+
+
 def _port_range(value: int | str, label: str) -> list[int]:
     """Expand one port or an inclusive ``start-end`` range."""
     raw = str(value).strip()
@@ -654,6 +708,11 @@ class ContainerSupervisor:
         self._create_client = None  # ditto — see _docker_for_create
         self._containers: dict[str, _Container] = {}
         self._engine_arch_cache: str | None = None  # memoized — see _engine_arch
+        self._engine_limits_cache: set[str] | None = None  # see _engine_missing_limits
+        #: container key -> limit kinds dropped on its LAST start. SET when a
+        #: start drops a limit, CLEARED when a later start keeps them all or the
+        #: container is stopped. Read by ``degradations.limit_rows``.
+        self.limits_dropped: dict[str, list[str]] = {}
 
     @property
     def available(self) -> bool:
@@ -1160,10 +1219,70 @@ class ContainerSupervisor:
             kwargs["ports"] = {f"{c.port}/tcp": c.port}
 
         c.running_image = ref
-        container = client.containers.run(ref, **kwargs)
+        container = self._run_container(client, c, ref, kwargs)
         c.container_id = getattr(container, "id", None)
         log.info("apps: started container %s id=%s", c.name, c.container_id)
         return self.status(app_id)
+
+    def _engine_missing_limits(self, client) -> set[str]:
+        """Limit kinds the engine reports it cannot enforce (cached per client).
+
+        Fails open to "none missing": an engine whose ``info()`` errors or does
+        not report the flags is trusted, and the error-text retry in
+        :meth:`_run_container` is the backstop for one that lies.
+        """
+        if self._engine_limits_cache is None:
+            try:
+                self._engine_limits_cache = unenforceable_limits(client.info())
+            except Exception as exc:  # noqa: BLE001 — best-effort probe
+                log.warning("apps: engine info() failed (%s) — assuming limits "
+                            "are enforceable", exc)
+                return set()
+        return self._engine_limits_cache
+
+    def _run_container(self, client, c, ref: str, kwargs: dict):
+        """``containers.run`` with the cgroup safety net and a readable error.
+
+        1. Limits the engine says it cannot enforce are dropped up front.
+        2. If the engine still refuses with a missing-controller error, retry
+           once with every limit dropped (covers an engine whose ``info()``
+           lies, or reports nothing).
+        3. Any remaining engine failure becomes a ``ContainerError`` whose first
+           line names the app and carries the engine's own message, not the
+           ``500 Server Error ... for url`` wrapper.
+        """
+        dropped = _drop_limits(kwargs, self._engine_missing_limits(client))
+        try:
+            try:
+                container = client.containers.run(ref, **kwargs)
+            except Exception as exc:  # noqa: BLE001
+                if not _CGROUP_ERROR_RE.search(_engine_message(exc)):
+                    raise
+                log.warning("apps: %s refused to start for a missing cgroup "
+                            "controller (%s) — retrying without resource limits",
+                            c.name, _engine_message(exc))
+                dropped |= _drop_limits(kwargs, {"memory", "cpu", "pids"})
+                try:  # a failed create can leave the name taken
+                    _discard(client.containers.get(c.name), c.name)
+                except Exception:  # noqa: BLE001 — NotFound is the normal case
+                    pass
+                container = client.containers.run(ref, **kwargs)
+        except ContainerError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            from docker.errors import DockerException
+            if not isinstance(exc, DockerException):
+                raise
+            raise ContainerError(
+                f"The container engine refused to start {c.app_id}: "
+                f"{_engine_message(exc)}") from exc
+        if dropped:
+            self.limits_dropped[c.app_id] = sorted(dropped)
+            log.warning("apps: %s started WITHOUT %s limit(s) — this engine cannot "
+                        "enforce them", c.name, "/".join(sorted(dropped)))
+        else:
+            self.limits_dropped.pop(c.app_id, None)
+        return container
 
     def stop(self, app_id: str) -> dict:
         c = self._require(app_id)
@@ -1176,6 +1295,7 @@ class ContainerSupervisor:
         except NotFound:
             pass
         c.container_id = None
+        self.limits_dropped.pop(app_id, None)
         return {"container": c.name, "running": False}
 
     # ---- workspace-identity drift ----------------------------------------
