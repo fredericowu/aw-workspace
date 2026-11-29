@@ -417,6 +417,25 @@ def _image_fallback_apps(runtime) -> list[dict]:
     return out
 
 
+def _limits_not_enforced_apps(runtime) -> list[dict]:
+    """Running Tier-2 apps that started WITHOUT resource limits because the engine cannot
+    enforce them (``ContainerSupervisor.limits_dropped``).
+
+    SET: a start dropped (recorded as a label on the container, so every worker sees it) a memory/cpu/pids limit — the engine's ``info()`` said it cannot
+    enforce it, or it refused with a missing-controller error and the retry without limits
+    worked. CLEAR: the container was recreated with every limit kept, or removed.
+    GATE: doctor only — the app is up, so this must not flip ``/api/health`` to degraded.
+    """
+    containers = getattr(runtime, "containers", None)
+    try:
+        dropped = containers.limits_dropped() if containers is not None else {}
+    except Exception:  # noqa: BLE001 — doctor must not fail on an unreadable engine
+        return []
+    return [{"app": app_id, "limits": list(kinds),
+             "detail": "resource limits not enforced on this engine"}
+            for app_id, kinds in sorted(dropped.items())]
+
+
 def _config_for_install(app_id: str, data: dict, runtime, reconciler) -> dict:
     """Config to install ``app_id`` with: the caller's if it sent one,
     otherwise whatever is already on record for that app.
@@ -1894,6 +1913,7 @@ def register_apps_routes(app: FastAPI) -> AppRuntime:
         knowledge_mirror_problems = await asyncio.to_thread(_knowledge_mirror_problems, runtime)
         emulated_apps = await asyncio.to_thread(_emulated_apps, runtime)
         image_fallback_apps = _image_fallback_apps(runtime)
+        limits_not_enforced = _limits_not_enforced_apps(runtime)
         # Design §A.2: the audit itself must not rot silently the way the
         # doctor-watch task once did (disabled 2026-09-09, noticed
         # 2026-10-11) — 5x its own ~60s cadence is generous headroom for
@@ -1934,6 +1954,7 @@ def register_apps_routes(app: FastAPI) -> AppRuntime:
                    and not knowledge_mirror_problems
                    and not emulated_apps
                    and not image_fallback_apps
+                   and not limits_not_enforced
                    and vault_status.get("reachable") is not False
                    and not remote_host_postgres_backup["stale"]
                    and not claude_config["corrupt"]
@@ -1944,6 +1965,7 @@ def register_apps_routes(app: FastAPI) -> AppRuntime:
             "knowledge_mirrors": knowledge_mirror_problems,
             "emulated_apps": emulated_apps,
             "image_fallback_apps": image_fallback_apps,
+            "limits_not_enforced_apps": limits_not_enforced,
             "activation_audit": {
                 "last_run_age_s": activation_audit_age_s,
                 "stale": activation_audit_stale,
