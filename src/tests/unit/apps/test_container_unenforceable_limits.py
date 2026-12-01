@@ -204,7 +204,7 @@ def test_backticked_crun_error_retries_with_podman_unlimited_pids(monkeypatch):
     assert len(client.runs) == 2
     assert client.runs[1]["pids_limit"] == UNLIMITED_PIDS_PODMAN == 0
     assert "mem_limit" not in client.runs[1]
-    assert s.limits_dropped()["kali"] == ["cpu", "memory", "pids"]
+    assert s.limits_dropped()["kali"] == ["cpu", "memory"]
 
 
 def test_upfront_drop_uses_podman_value_and_docker_keeps_minus_one(monkeypatch):
@@ -258,14 +258,16 @@ def test_podman_pids_only_fallback_is_reported_after_retry(monkeypatch):
     assert [r["limits"] for r in rows] == [["pids"]]
 
 
-def test_podman_pids_only_fallback_is_reported_upfront(monkeypatch):
+def test_podman_upfront_no_resources_does_not_guess_a_default_cap(monkeypatch):
+    """containers.conf may set pids_limit=0; without a refusal naming the pids
+    controller the default's existence is unknown, so nothing is reported."""
     client = _Client(info={"PidsLimit": False})
     client.version_payload = _PODMAN
     s = _sup(monkeypatch, client, resources=False)
     s.start("kali")
-    assert len(client.runs) == 1
-    assert client.runs[0]["pids_limit"] == 0
-    assert s.limits_dropped() == {"kali": ["pids"]}
+    assert len(client.runs) == 1 and client.runs[0]["pids_limit"] == 0
+    assert "aw.limits-dropped" not in client.runs[0].get("labels", {})
+    assert s.limits_dropped() == {}
 
 
 def test_docker_no_resources_reports_nothing(monkeypatch):
@@ -289,14 +291,14 @@ def test_enforced_start_has_no_label_and_no_pids_limit(monkeypatch):
 
 
 def test_pids_only_row_clears_after_stop_and_enforced_restart(monkeypatch):
-    client = _Client(info={"PidsLimit": False})
+    client = _Client(info={"PidsLimit": True}, fail=_no_pids_controller)
     client.version_payload = _PODMAN
     s = _sup(monkeypatch, client, resources=False)
     s.start("kali")
     assert s.limits_dropped() == {"kali": ["pids"]}
     s.stop("kali")
     client.live.clear()
-    client._info = {"PidsLimit": True}
+    client.fail = None
     s.start("kali")
-    assert "aw.limits-dropped" not in client.runs[1].get("labels", {})
+    assert "aw.limits-dropped" not in client.runs[-1].get("labels", {})
     assert s.limits_dropped() == {}

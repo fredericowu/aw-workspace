@@ -572,8 +572,8 @@ def _drop_limits(kwargs: dict, kinds: set[str],
     Returns the kinds that were actually present (what the operator lost).
     ``pids`` is replaced by an explicit unlimited value rather than removed,
     because omitting it makes the engine apply its own default limit.
-    ``engine_default_pids`` (Podman) also reports ``pids`` when none was set:
-    omitting it would have meant the engine's default (2048), now lost.
+    ``engine_default_pids`` also reports ``pids`` when none was set: the caller
+    has evidence the engine's default cap (Podman 2048) applied and is now lost.
     """
     dropped: set[str] = set()
     if "memory" in kinds and kwargs.pop("mem_limit", None) is not None:
@@ -1294,8 +1294,7 @@ class ContainerSupervisor:
         """
         missing = self._engine_missing_limits(client)
         unlimited = unlimited_pids_for(client) if missing else UNLIMITED_PIDS
-        dropped = _drop_limits(kwargs, missing, unlimited,
-                               engine_default_pids=unlimited is UNLIMITED_PIDS_PODMAN)
+        dropped = _drop_limits(kwargs, missing, unlimited)
         if dropped:
             kwargs.setdefault("labels", {})[LIMITS_DROPPED_LABEL] = ",".join(sorted(dropped))
         try:
@@ -1308,8 +1307,12 @@ class ContainerSupervisor:
                             "controller (%s) — retrying without resource limits",
                             c.name, _engine_message(exc))
                 retry_pids = unlimited_pids_for(client)
-                dropped |= _drop_limits(kwargs, {"memory", "cpu", "pids"}, retry_pids,
-                                        engine_default_pids=retry_pids is UNLIMITED_PIDS_PODMAN)
+                # The engine's default PIDs cap is only known to exist when its own
+                # refusal names the pids controller (containers.conf may set 0).
+                dropped |= _drop_limits(
+                    kwargs, {"memory", "cpu", "pids"}, retry_pids,
+                    engine_default_pids=(retry_pids is UNLIMITED_PIDS_PODMAN
+                                         and "pids" in _engine_message(exc).lower()))
                 if dropped:
                     kwargs.setdefault("labels", {})[LIMITS_DROPPED_LABEL] = ",".join(sorted(dropped))
                 try:  # a failed create can leave the name taken
