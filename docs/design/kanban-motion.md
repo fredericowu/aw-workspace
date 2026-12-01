@@ -88,8 +88,21 @@ Order inside `sweep_planned(dry_run=False)`:
 5. **Pulls**: for each eligible Planned parent, in priority then age order,
    move it to In Progress, stamp `PlanSlug` only if it was empty, add one
    comment naming the iteration, and dispatch its next child.
-6. **Ledger notes**: write `intake-pulled` and `intake-dispatched-<agent>`
-   annotations on the running iteration, for people to read.
+6. **Intake record** (corrected by card 4295bf3b; the earlier `intake-pulled`
+   / `intake-dispatched-<agent>` annotations were never rendered by the ledger
+   reader and shared a key space with the attention sweep, so they are gone):
+   one row per evaluated candidate (pulls, skips, caps, In Progress
+   continuations) goes to the iteration's own `intake` record through
+   `POST /api/plans/{slug}/iterations/{id}/intake`. Dry runs persist rows only
+   when `iteration_plan_slug` resolves to a running iteration; the default
+   empty-body preview returns its rows in the response only. The evaluated
+   rows are written once before any board write; each live row's outcome is
+   written right after its actions. Live acts only on rows AP-MT accepted. If
+   the evaluated-row write fails, the tick returns `ledger_blind` before any
+   board write. If an outcome write fails twice, the tick returns
+   `ledger_blind` and stops further writes; earlier board changes and
+   dispatches still stand and need reconciling. The ledger reader shows intake
+   as a separate intake section, flagging cards that are also attention rows.
 
 A child goes through `sweep_ready`'s single-card path, so it gets the same
 claim, dispatch fence, size-hold check, agent validation and run id stamp as
