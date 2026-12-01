@@ -239,7 +239,7 @@ def _image_fallback_apps(rows: list) -> int:
 
 
 def _limits_not_enforced(rows: list) -> int:
-    """Apps running without the memory/cpu/pids limits their manifest asked for."""
+    """Apps running without the memory/cpu/pids limits they were meant to run with (declared, or the engine default)."""
     if not rows:
         return 0
     print()

@@ -72,11 +72,11 @@ class _Client:
         return self._info
 
 
-def _sup(monkeypatch, client):
+def _sup(monkeypatch, client, resources=True):
     s = ContainerSupervisor(socket="/dev/null")
     monkeypatch.setattr(s, "_new_client", lambda timeout: client)
-    s.register("kali", image="ghcr.io/example/kali:latest", port=3000,
-               resources={"mem_mb": 4096, "cpus": 2})
+    kw = {"resources": {"mem_mb": 4096, "cpus": 2}} if resources else {}
+    s.register("kali", image="ghcr.io/example/kali:latest", port=3000, **kw)
     return s
 
 
@@ -204,7 +204,7 @@ def test_backticked_crun_error_retries_with_podman_unlimited_pids(monkeypatch):
     assert len(client.runs) == 2
     assert client.runs[1]["pids_limit"] == UNLIMITED_PIDS_PODMAN == 0
     assert "mem_limit" not in client.runs[1]
-    assert s.limits_dropped()["kali"] == ["cpu", "memory"]
+    assert s.limits_dropped()["kali"] == ["cpu", "memory", "pids"]
 
 
 def test_upfront_drop_uses_podman_value_and_docker_keeps_minus_one(monkeypatch):
@@ -230,3 +230,73 @@ def test_podman_zero_survives_docker_py_serialization():
         hc = api.create_host_config(pids_limit=value)
         assert json.loads(json.dumps(hc))["PidsLimit"] == expected
     assert "PidsLimit" not in api.create_host_config(pids_limit=0)   # the trap
+
+
+_PODMAN = {"Components": [{"Name": "Podman Engine"}]}
+
+
+def _no_pids_controller(kwargs):
+    from docker.errors import APIError
+    if kwargs.get("pids_limit") != 0:
+        return APIError("500", explanation=(
+            "crun: controller `pids` is not available under /sys/fs/cgroup/x/"
+            "cgroup.controllers: OCI runtime error"))
+
+
+def test_podman_pids_only_fallback_is_reported_after_retry(monkeypatch):
+    from types import SimpleNamespace
+    from src.apps.routes import _limits_not_enforced_apps
+    client = _Client(info={"PidsLimit": True}, fail=_no_pids_controller)
+    client.version_payload = _PODMAN
+    s = _sup(monkeypatch, client, resources=False)
+    s.start("kali")
+    assert len(client.runs) == 2
+    assert client.runs[1]["pids_limit"] == UNLIMITED_PIDS_PODMAN == 0
+    assert client.runs[1]["labels"]["aw.limits-dropped"] == "pids"
+    assert s.limits_dropped() == {"kali": ["pids"]}
+    rows = _limits_not_enforced_apps(SimpleNamespace(containers=s))
+    assert [r["limits"] for r in rows] == [["pids"]]
+
+
+def test_podman_pids_only_fallback_is_reported_upfront(monkeypatch):
+    client = _Client(info={"PidsLimit": False})
+    client.version_payload = _PODMAN
+    s = _sup(monkeypatch, client, resources=False)
+    s.start("kali")
+    assert len(client.runs) == 1
+    assert client.runs[0]["pids_limit"] == 0
+    assert s.limits_dropped() == {"kali": ["pids"]}
+
+
+def test_docker_no_resources_reports_nothing(monkeypatch):
+    client = _Client(info={"PidsLimit": False})
+    client.version_payload = {"Components": [{"Name": "Engine"}]}
+    s = _sup(monkeypatch, client, resources=False)
+    s.start("kali")
+    assert client.runs[0]["pids_limit"] == -1
+    assert "aw.limits-dropped" not in client.runs[0].get("labels", {})
+    assert s.limits_dropped() == {}
+
+
+def test_enforced_start_has_no_label_and_no_pids_limit(monkeypatch):
+    client = _Client(info={"MemoryLimit": True, "CpuCfsQuota": True, "PidsLimit": True})
+    client.version_payload = _PODMAN
+    s = _sup(monkeypatch, client, resources=False)
+    s.start("kali")
+    assert "pids_limit" not in client.runs[0]
+    assert "aw.limits-dropped" not in client.runs[0].get("labels", {})
+    assert s.limits_dropped() == {}
+
+
+def test_pids_only_row_clears_after_stop_and_enforced_restart(monkeypatch):
+    client = _Client(info={"PidsLimit": False})
+    client.version_payload = _PODMAN
+    s = _sup(monkeypatch, client, resources=False)
+    s.start("kali")
+    assert s.limits_dropped() == {"kali": ["pids"]}
+    s.stop("kali")
+    client.live.clear()
+    client._info = {"PidsLimit": True}
+    s.start("kali")
+    assert "aw.limits-dropped" not in client.runs[1].get("labels", {})
+    assert s.limits_dropped() == {}
