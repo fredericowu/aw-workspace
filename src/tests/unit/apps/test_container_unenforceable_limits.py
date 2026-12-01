@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import pytest
 
-from src.apps.containers import UNLIMITED_PIDS, ContainerError, ContainerSupervisor
+from src.apps.containers import (UNLIMITED_PIDS, UNLIMITED_PIDS_PODMAN, _CGROUP_ERROR_RE,
+                                 ContainerError, ContainerSupervisor)
 
 
 class _Obj:
@@ -57,6 +58,13 @@ class _Client:
         self.live: dict = {}
         self._info = info if info is not None else {}
         self.fail = fail
+
+    version_payload = None
+
+    def version(self):
+        if self.version_payload is None:
+            raise RuntimeError("no version")
+        return self.version_payload
 
     def info(self):
         if isinstance(self._info, Exception):
@@ -161,3 +169,52 @@ def test_limits_not_enforced_doctor_section(monkeypatch):
         {"app": "kali", "limits": ["memory"],
          "detail": "resource limits not enforced on this engine"}]
     assert _limits_not_enforced_apps(SimpleNamespace(containers=None)) == []
+
+
+# Exact strings from Podman 6.0.2 / crun on a Surface with no pids controller
+# (card 4295bf3b): the file name is backticked, which the first regex missed.
+@pytest.mark.parametrize("msg", [
+    "crun: open `memory.max` for writing: No such file or directory: OCI runtime "
+    "attempted to invoke a command that was not found",
+    "crun: controller `pids` is not available under /sys/fs/cgroup/non-systemd/x/"
+    "cgroup.controllers: OCI runtime error",
+    "crun: open memory.max for writing: No such file or directory",
+])
+def test_cgroup_regex_matches_real_crun_wording(msg):
+    assert _CGROUP_ERROR_RE.search(msg)
+
+
+def test_cgroup_regex_ignores_unrelated_failure():
+    assert not _CGROUP_ERROR_RE.search(
+        "crun: executable file `/aw-qa-missing` not found: No such file or directory")
+
+
+def test_backticked_crun_error_retries_with_podman_unlimited_pids(monkeypatch):
+    from docker.errors import APIError
+
+    def fail(kwargs):
+        if "mem_limit" in kwargs or kwargs.get("pids_limit") != 0:
+            return APIError("500", explanation=(
+                "crun: open `memory.max` for writing: No such file or directory"))
+
+    client = _Client(info={"MemoryLimit": True}, fail=fail)
+    client.version_payload = {"Components": [{"Name": "Podman Engine"}]}
+    s = _sup(monkeypatch, client)
+    s.start("kali")
+    assert len(client.runs) == 2
+    assert client.runs[1]["pids_limit"] == UNLIMITED_PIDS_PODMAN == 0
+    assert "mem_limit" not in client.runs[1]
+    assert s.limits_dropped()["kali"] == ["cpu", "memory"]
+
+
+def test_upfront_drop_uses_podman_value_and_docker_keeps_minus_one(monkeypatch):
+    info = {"MemoryLimit": False, "PidsLimit": False}
+    podman = _Client(info=info)
+    podman.version_payload = {"Components": [{"Name": "Podman Engine"}]}
+    _sup(monkeypatch, podman).start("kali")
+    assert podman.runs[0]["pids_limit"] == 0
+
+    docker = _Client(info=info)
+    docker.version_payload = {"Components": [{"Name": "Engine"}]}
+    _sup(monkeypatch, docker).start("kali")
+    assert docker.runs[0]["pids_limit"] == -1
