@@ -125,13 +125,19 @@ owns an epic.
 **Choosing the child.** `_pick_child` picks one child per parent, oldest first.
 `ChildCards` relation order is used only if `created_time` never decreases
 along it (Notion gives no ordering guarantee); otherwise the sort is
-`created_time`, relation position, then title. The rules:
+`created_time`, then title, then relation position. The rules:
 
 - One child in flight per parent. A child In Progress or Ready counts, unless
   its `SweepBlock` is human-judged (then the owner is the bottleneck, not the
-  repo, and siblings may go).
-- Only Backlog or Planned children are dispatchable. Skipped: `decision`-tagged
-  children, size-held children, and children with a run already active.
+  repo, and siblings may go). This guarantee is only as complete as the
+  `ChildCards` relation the board summary returns: Notion can truncate a long
+  relation (25 inline items), and intake checks only the ids it was given. If
+  the only child already in flight is omitted, intake can dispatch a visible
+  Backlog sibling and a second child runs for that parent.
+- Only Backlog or Planned children are dispatchable. Intake skips
+  `decision`-tagged and size-held children. If the next otherwise eligible
+  child already has an active run, intake stops selection for that parent
+  (reported as `in_flight_child`) and does not move on to an idle sibling.
 - A child that cannot be read fails closed: no pick for that parent.
 - No children: the parent is pulled with no dispatch, and the Project Manager
   routes it. All children terminal: pulled with no dispatch, and the Project
