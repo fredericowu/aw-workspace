@@ -565,12 +565,15 @@ def unlimited_pids_for(client) -> int:
 
 
 def _drop_limits(kwargs: dict, kinds: set[str],
-                 unlimited_pids: int = UNLIMITED_PIDS) -> set[str]:
+                 unlimited_pids: int = UNLIMITED_PIDS,
+                 engine_default_pids: bool = False) -> set[str]:
     """Remove limits of ``kinds`` from ``kwargs`` in place.
 
     Returns the kinds that were actually present (what the operator lost).
     ``pids`` is replaced by an explicit unlimited value rather than removed,
     because omitting it makes the engine apply its own default limit.
+    ``engine_default_pids`` also reports ``pids`` when none was set: the caller
+    has evidence the engine's default cap (Podman 2048) applied and is now lost.
     """
     dropped: set[str] = set()
     if "memory" in kinds and kwargs.pop("mem_limit", None) is not None:
@@ -579,6 +582,8 @@ def _drop_limits(kwargs: dict, kinds: set[str],
         dropped.add("cpu")
     if "pids" in kinds:
         if kwargs.get("pids_limit") not in (None, UNLIMITED_PIDS, UNLIMITED_PIDS_PODMAN):
+            dropped.add("pids")
+        elif engine_default_pids and "pids_limit" not in kwargs:
             dropped.add("pids")
         kwargs["pids_limit"] = unlimited_pids
     return dropped
@@ -1301,9 +1306,15 @@ class ContainerSupervisor:
                 log.warning("apps: %s refused to start for a missing cgroup "
                             "controller (%s) — retrying without resource limits",
                             c.name, _engine_message(exc))
-                dropped |= _drop_limits(kwargs, {"memory", "cpu", "pids"},
-                                        unlimited_pids_for(client))
-                kwargs.setdefault("labels", {})[LIMITS_DROPPED_LABEL] = ",".join(sorted(dropped))
+                retry_pids = unlimited_pids_for(client)
+                # The engine's default PIDs cap is only known to exist when its own
+                # refusal names the pids controller (containers.conf may set 0).
+                dropped |= _drop_limits(
+                    kwargs, {"memory", "cpu", "pids"}, retry_pids,
+                    engine_default_pids=(retry_pids is UNLIMITED_PIDS_PODMAN
+                                         and "pids" in _engine_message(exc).lower()))
+                if dropped:
+                    kwargs.setdefault("labels", {})[LIMITS_DROPPED_LABEL] = ",".join(sorted(dropped))
                 try:  # a failed create can leave the name taken
                     _discard(client.containers.get(c.name), c.name)
                 except Exception:  # noqa: BLE001 — NotFound is the normal case

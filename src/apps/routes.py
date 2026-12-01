@@ -421,7 +421,7 @@ def _limits_not_enforced_apps(runtime) -> list[dict]:
     """Running Tier-2 apps that started WITHOUT resource limits because the engine cannot
     enforce them (``ContainerSupervisor.limits_dropped``).
 
-    SET: a start dropped (recorded as a label on the container, so every worker sees it) a memory/cpu/pids limit — the engine's ``info()`` said it cannot
+    SET: a start dropped (recorded as a label on the container, so every worker sees it) a memory/cpu/pids limit (pids includes the engine default, e.g. Podman 2048) — the engine's ``info()`` said it cannot
     enforce it, or it refused with a missing-controller error and the retry without limits
     worked. CLEAR: the container was recreated with every limit kept, or removed.
     GATE: doctor only — the app is up, so this must not flip ``/api/health`` to degraded.
