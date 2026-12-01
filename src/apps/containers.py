@@ -512,8 +512,26 @@ _LIMIT_INFO_KEYS = {"memory": "MemoryLimit", "cpu": "CpuCfsQuota", "pids": "Pids
 #: own default of 2048 to a container that sends none, and that default needs
 #: the ``pids`` controller — absent on an engine without cgroup delegation, so
 #: even a container with NO limits fails to start there. -1 is the documented
-#: "unlimited" for both docker and podman (0 is "unset" on docker).
+#: "unlimited" on docker (0 is "unset" there, also unlimited, but -1 is explicit).
 UNLIMITED_PIDS = -1
+
+#: Podman without the ``pids`` controller REFUSES -1 ("controller `pids` is not
+#: available"); only 0 starts (measured on Podman 6.0.2, card 4295bf3b). Podman
+#: reads 0 as "do not set a pids limit", which is the unlimited we want.
+class _SentZero(int):
+    """``0`` that docker-py still serializes.
+
+    docker-py 7.1 guards ``PidsLimit`` with ``if pids_limit:``, so a plain 0 is
+    dropped from the create request and Podman falls back to its 2048 default
+    (which needs the missing controller). A truthy int subclass passes the guard
+    and JSON-encodes as ``0``.
+    """
+
+    def __bool__(self) -> bool:
+        return True
+
+
+UNLIMITED_PIDS_PODMAN = _SentZero(0)
 
 #: Container label naming the limit kinds a start had to drop (comma-separated).
 LIMITS_DROPPED_LABEL = "aw.limits-dropped"
@@ -521,7 +539,8 @@ LIMITS_DROPPED_LABEL = "aw.limits-dropped"
 #: Engine start errors that mean "a cgroup controller is missing", i.e. a
 #: retry without limits can succeed. Matches crun's wording.
 _CGROUP_ERROR_RE = re.compile(
-    r"(open (memory|cpu|pids)[.\w]* for writing|controller \S+ is not available"
+    r"(open [`'\"]?(memory|cpu|pids)[.\w]*[`'\"]? for writing"
+    r"|controller [`'\"]?\S+?[`'\"]? is not available"
     r"|cgroup.*(controller|delegat))", re.IGNORECASE)
 
 
@@ -531,7 +550,22 @@ def unenforceable_limits(info: dict | None) -> set[str]:
     return {kind for kind, key in _LIMIT_INFO_KEYS.items() if info.get(key) is False}
 
 
-def _drop_limits(kwargs: dict, kinds: set[str]) -> set[str]:
+def unlimited_pids_for(client) -> int:
+    """The "no pids limit" value this engine accepts: 0 on Podman, -1 otherwise.
+
+    Fails to the Docker value when the engine cannot be identified.
+    """
+    try:
+        comps = (client.version() or {}).get("Components") or []
+        if any("podman" in str(c.get("Name", "")).lower() for c in comps):
+            return UNLIMITED_PIDS_PODMAN
+    except Exception:  # noqa: BLE001 — best-effort probe
+        pass
+    return UNLIMITED_PIDS
+
+
+def _drop_limits(kwargs: dict, kinds: set[str],
+                 unlimited_pids: int = UNLIMITED_PIDS) -> set[str]:
     """Remove limits of ``kinds`` from ``kwargs`` in place.
 
     Returns the kinds that were actually present (what the operator lost).
@@ -544,9 +578,9 @@ def _drop_limits(kwargs: dict, kinds: set[str]) -> set[str]:
     if "cpu" in kinds and kwargs.pop("nano_cpus", None) is not None:
         dropped.add("cpu")
     if "pids" in kinds:
-        if kwargs.get("pids_limit") not in (None, UNLIMITED_PIDS):
+        if kwargs.get("pids_limit") not in (None, UNLIMITED_PIDS, UNLIMITED_PIDS_PODMAN):
             dropped.add("pids")
-        kwargs["pids_limit"] = UNLIMITED_PIDS
+        kwargs["pids_limit"] = unlimited_pids
     return dropped
 
 
@@ -1253,7 +1287,9 @@ class ContainerSupervisor:
         What was dropped is recorded as a container LABEL (``LIMITS_DROPPED_LABEL``)
         so every worker's doctor sees it, not just the one that started the app.
         """
-        dropped = _drop_limits(kwargs, self._engine_missing_limits(client))
+        missing = self._engine_missing_limits(client)
+        unlimited = unlimited_pids_for(client) if missing else UNLIMITED_PIDS
+        dropped = _drop_limits(kwargs, missing, unlimited)
         if dropped:
             kwargs.setdefault("labels", {})[LIMITS_DROPPED_LABEL] = ",".join(sorted(dropped))
         try:
@@ -1265,7 +1301,8 @@ class ContainerSupervisor:
                 log.warning("apps: %s refused to start for a missing cgroup "
                             "controller (%s) — retrying without resource limits",
                             c.name, _engine_message(exc))
-                dropped |= _drop_limits(kwargs, {"memory", "cpu", "pids"})
+                dropped |= _drop_limits(kwargs, {"memory", "cpu", "pids"},
+                                        unlimited_pids_for(client))
                 kwargs.setdefault("labels", {})[LIMITS_DROPPED_LABEL] = ",".join(sorted(dropped))
                 try:  # a failed create can leave the name taken
                     _discard(client.containers.get(c.name), c.name)
