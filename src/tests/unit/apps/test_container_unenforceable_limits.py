@@ -218,3 +218,15 @@ def test_upfront_drop_uses_podman_value_and_docker_keeps_minus_one(monkeypatch):
     docker.version_payload = {"Components": [{"Name": "Engine"}]}
     _sup(monkeypatch, docker).start("kali")
     assert docker.runs[0]["pids_limit"] == -1
+
+
+def test_podman_zero_survives_docker_py_serialization():
+    """The SDK drops a plain 0 from HostConfig; the request must carry PidsLimit 0."""
+    import json
+    from docker.api import APIClient
+    api = APIClient.__new__(APIClient)
+    api._version = "1.43"
+    for value, expected in ((UNLIMITED_PIDS_PODMAN, 0), (UNLIMITED_PIDS, -1)):
+        hc = api.create_host_config(pids_limit=value)
+        assert json.loads(json.dumps(hc))["PidsLimit"] == expected
+    assert "PidsLimit" not in api.create_host_config(pids_limit=0)   # the trap

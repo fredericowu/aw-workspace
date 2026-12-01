@@ -518,7 +518,20 @@ UNLIMITED_PIDS = -1
 #: Podman without the ``pids`` controller REFUSES -1 ("controller `pids` is not
 #: available"); only 0 starts (measured on Podman 6.0.2, card 4295bf3b). Podman
 #: reads 0 as "do not set a pids limit", which is the unlimited we want.
-UNLIMITED_PIDS_PODMAN = 0
+class _SentZero(int):
+    """``0`` that docker-py still serializes.
+
+    docker-py 7.1 guards ``PidsLimit`` with ``if pids_limit:``, so a plain 0 is
+    dropped from the create request and Podman falls back to its 2048 default
+    (which needs the missing controller). A truthy int subclass passes the guard
+    and JSON-encodes as ``0``.
+    """
+
+    def __bool__(self) -> bool:
+        return True
+
+
+UNLIMITED_PIDS_PODMAN = _SentZero(0)
 
 #: Container label naming the limit kinds a start had to drop (comma-separated).
 LIMITS_DROPPED_LABEL = "aw.limits-dropped"
