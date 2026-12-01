@@ -93,12 +93,16 @@ Order inside `sweep_planned(dry_run=False)`:
    reader and shared a key space with the attention sweep, so they are gone):
    one row per evaluated candidate (pulls, skips, caps, In Progress
    continuations) goes to the iteration's own `intake` record through
-   `POST /api/plans/{slug}/iterations/{id}/intake`, in dry run and live. The
-   evaluated rows are written once before any board write; each live row's
-   outcome is written right after its actions. Live acts only on rows AP-MT
-   accepted; if the write fails the tick returns `ledger_blind` and writes
-   nothing to the board. The ledger reader shows it as a separate intake
-   section, flagging cards that are also attention rows.
+   `POST /api/plans/{slug}/iterations/{id}/intake`. Dry runs persist rows only
+   when `iteration_plan_slug` resolves to a running iteration; the default
+   empty-body preview returns its rows in the response only. The evaluated
+   rows are written once before any board write; each live row's outcome is
+   written right after its actions. Live acts only on rows AP-MT accepted. If
+   the evaluated-row write fails, the tick returns `ledger_blind` before any
+   board write. If an outcome write fails twice, the tick returns
+   `ledger_blind` and stops further writes; earlier board changes and
+   dispatches still stand and need reconciling. The ledger reader shows intake
+   as a separate intake section, flagging cards that are also attention rows.
 
 A child goes through `sweep_ready`'s single-card path, so it gets the same
 claim, dispatch fence, size-hold check, agent validation and run id stamp as
