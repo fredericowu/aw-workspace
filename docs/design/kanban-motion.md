@@ -95,8 +95,16 @@ Order inside `sweep_planned(dry_run=False)`:
    continuations) goes to the iteration's own `intake` record through
    `POST /api/plans/{slug}/iterations/{id}/intake`. Dry runs persist rows only
    when `iteration_plan_slug` resolves to a running iteration; the default
-   empty-body preview returns its rows in the response only. The evaluated
-   rows are written once before any board write; each live row's outcome is
+   empty-body preview returns its rows in the response only. Every call is one
+   intake tick with its own `tick_id` (design v2): the rules below (first
+   evaluated write per card wins, mode fixed by the first write, one outcome
+   per card) apply per tick, so a preview and a live tick, or two live ticks,
+   can share an iteration. An identical outcome replay is acknowledged, a
+   different one is a stored 409, and an iteration keeps at most 12 ticks (a
+   new tick drops the oldest dry-run tick; when all 12 are live, the next
+   evaluated write is a stored 409, so that tick returns `ledger_blind` with no
+   board writes and intake stays blind for the iteration). The evaluated
+   rows are written once per tick before any board write; each live row's outcome is
    written right after its actions. Live acts only on rows AP-MT accepted. If
    the evaluated-row write fails, the tick returns `ledger_blind` before any
    board write. If an outcome write fails twice, the tick returns
