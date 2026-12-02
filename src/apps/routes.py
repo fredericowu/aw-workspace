@@ -1913,7 +1913,7 @@ def register_apps_routes(app: FastAPI) -> AppRuntime:
         knowledge_mirror_problems = await asyncio.to_thread(_knowledge_mirror_problems, runtime)
         emulated_apps = await asyncio.to_thread(_emulated_apps, runtime)
         image_fallback_apps = _image_fallback_apps(runtime)
-        limits_not_enforced = _limits_not_enforced_apps(runtime)
+        limits_not_enforced = await asyncio.to_thread(_limits_not_enforced_apps, runtime)
         # Design §A.2: the audit itself must not rot silently the way the
         # doctor-watch task once did (disabled 2026-09-09, noticed
         # 2026-10-11) — 5x its own ~60s cadence is generous headroom for
