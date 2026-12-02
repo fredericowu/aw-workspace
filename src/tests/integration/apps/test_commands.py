@@ -228,6 +228,28 @@ def test_doctor_reports_a_present_but_broken_cli():
     assert unhealthy[0]["path"]
 
 
+def test_doctor_runs_limits_not_enforced_off_the_event_loop(monkeypatch):
+    """`_limits_not_enforced_apps` lists engine containers (blocking I/O); the
+    async handler must run it in a worker thread, not on the event loop."""
+    import asyncio
+    from src.apps import routes
+
+    seen = {}
+
+    def fake(_runtime):
+        try:
+            asyncio.get_running_loop()
+            seen["on_loop"] = True
+        except RuntimeError:
+            seen["on_loop"] = False
+        return []
+
+    monkeypatch.setattr(routes, "_limits_not_enforced_apps", fake)
+    _runtime, client = _doctor_client()
+    assert client.get("/api/apps/-/doctor").status_code == 200
+    assert seen == {"on_loop": False}
+
+
 def test_doctor_is_ok_when_nothing_is_degraded(tmp_path, monkeypatch):
     # Includes a fresh aw-remote-host-postgres backup status file: that
     # check is a real, folded-into-ok degradation (no backup has ever run
