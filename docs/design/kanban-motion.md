@@ -101,7 +101,9 @@ Order inside `sweep_planned(dry_run=False)`:
    per card) apply per tick, so a preview and a live tick, or two live ticks,
    can share an iteration. An identical outcome replay is acknowledged, a
    different one is a stored 409, and an iteration keeps at most 12 ticks (a
-   new tick drops the oldest dry-run tick). The evaluated
+   new tick drops the oldest dry-run tick; when all 12 are live, the next
+   evaluated write is a stored 409, so that tick returns `ledger_blind` with no
+   board writes and intake stays blind for the iteration). The evaluated
    rows are written once per tick before any board write; each live row's outcome is
    written right after its actions. Live acts only on rows AP-MT accepted. If
    the evaluated-row write fails, the tick returns `ledger_blind` before any
