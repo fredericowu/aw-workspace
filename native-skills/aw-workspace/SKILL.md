@@ -437,9 +437,9 @@ enough to check the header logic when iterating on this.
 
 ## Convention: an app that needs an LLM completion doesn't hold a provider key
 
-Standing directive (Frederico, Telegram, 2026-10-23: "vamos usar sempre o
-ap-mt pra fazer o backend de agentes, os agentes ficam configurados lá, lá
-tem uma interface opencompat") — **no app in this workspace should hold an
+Standing directive (Frederico, Telegram, 2026-10-23, translated from
+Portuguese: "we will always use AP-MT as the backend for agents; the agents are
+configured there, and it has an OpenAI-compatible interface") — **no app in this workspace should hold an
 Anthropic/OpenAI/etc. API key as its primary LLM path.** Agents Platform
 Multitenant (AP-MT) is the backend for every agent/LLM call; it configures
 the agent and exposes an OpenAI-compatible surface any app can speak. First
