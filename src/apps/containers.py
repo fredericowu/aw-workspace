@@ -378,37 +378,27 @@ def _pull_ref(pull_client, ref: str, auth, engine_arch: str) -> None:
         raise
 
 
-def _real_pull_error(pull_client, ref: str, auth, platform: str | None = None) -> str | None:
-    """The engine's own pull failure text, or None when it cannot be recovered.
+def _pull_image(pull_client, ref: str, auth, platform: str | None = None) -> None:
+    """Pull ``ref`` in ONE attempt, raising the engine's own error on failure.
 
-    docker-py's ``images.pull`` discards the streamed ``error`` entries and then looks the image
-    up locally, so every failed pull surfaces as a 404 ``ImageNotFound`` about the *lookup* — auth,
-    DNS, network, disk and engine errors are all lost. Replaying the pull through the low-level
-    streaming API exposes the real message. Best-effort: any failure here just returns None.
+    docker-py's ``images.pull`` discards the streamed ``error`` entries, then looks the image up
+    locally: a failed pull surfaces as a 404 about the *lookup* (auth/DNS/network/disk lost), or
+    even returns a stale cached image after a streamed error. Consuming the low-level stream
+    ourselves keeps the real message, never replays the pull, and never swallows an error.
+    A client without the low-level API (test fakes) falls back to ``images.pull``.
     """
     api = getattr(pull_client, "api", None)
     if api is None or not hasattr(api, "pull"):
-        return None
+        kwargs = {"platform": platform} if platform else {}
+        pull_client.images.pull(ref, auth_config=auth, **kwargs)
+        return
     kwargs = {"stream": True, "decode": True, "auth_config": auth}
     if platform:
         kwargs["platform"] = platform
-    try:
-        for entry in api.pull(ref, **kwargs):
-            if isinstance(entry, dict) and (entry.get("error") or entry.get("errorDetail")):
-                detail = entry.get("errorDetail") or {}
-                return str(entry.get("error") or detail.get("message") or detail)
-    except Exception as exc:  # noqa: BLE001 — the engine's own transport/API error is the answer
-        return str(exc)
-    return None
-
-
-def _surface_pull_error(exc: Exception, pull_client, ref: str, auth, platform: str | None = None) -> Exception:
-    """Swap a swallowed-pull ``ImageNotFound``/404 for the engine's real pull error when recoverable."""
-    from docker.errors import NotFound
-    if not isinstance(exc, NotFound):
-        return exc
-    real = _real_pull_error(pull_client, ref, auth, platform)
-    return RuntimeError(real) if real else exc
+    for entry in api.pull(ref, **kwargs):
+        if isinstance(entry, dict) and (entry.get("error") or entry.get("errorDetail")):
+            detail = entry.get("errorDetail") or {}
+            raise RuntimeError(str(entry.get("error") or detail.get("message") or detail))
 
 
 def _registry_auth(image: str) -> dict | None:
@@ -1120,9 +1110,9 @@ class ContainerSupervisor:
         try:
             if not pre_pulled:  # the versioned ref was already pulled by _resolve_image
                 log.info("apps: pulling image %s for %s", ref, c.name)
-                pull_client.images.pull(ref, auth_config=auth)
+                _pull_image(pull_client, ref, auth)
         except Exception as exc:  # noqa: BLE001 — classified below
-            native_err = _surface_pull_error(exc, pull_client, ref, auth)
+            native_err = exc
             # A manifest-list arch mismatch on a non-amd64 engine means this
             # image simply has no build for this host — retry under
             # emulation BEFORE falling back to cache (not after): the native
@@ -1135,11 +1125,10 @@ class ContainerSupervisor:
                     log.warning(
                         "apps: %s has no %s build — pulling linux/amd64 under "
                         "emulation for %s", ref, engine_arch, c.name)
-                    pull_client.images.pull(ref, platform="linux/amd64", auth_config=auth)
+                    _pull_image(pull_client, ref, auth, "linux/amd64")
                     native_err = None
                 except Exception as exc2:  # noqa: BLE001
-                    amd64_err = _surface_pull_error(
-                        exc2, pull_client, ref, auth, "linux/amd64")
+                    amd64_err = exc2
 
         if native_err is not None:
             try:
@@ -1153,12 +1142,10 @@ class ContainerSupervisor:
                 # regardless of whether it drifts.
                 if amd64_err is None and engine_arch and engine_arch != "amd64":
                     try:
-                        pull_client.images.pull(
-                            ref, platform="linux/amd64", auth_config=auth)
+                        _pull_image(pull_client, ref, auth, "linux/amd64")
                         native_err = None
                     except Exception as exc3:  # noqa: BLE001
-                        amd64_err = _surface_pull_error(
-                            exc3, pull_client, ref, auth, "linux/amd64")
+                        amd64_err = exc3
                 if native_err is not None:
                     engine = (f"engine: unix://{self._socket}" if self._socket
                               else "engine: default docker client")

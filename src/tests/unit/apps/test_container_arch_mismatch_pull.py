@@ -269,21 +269,18 @@ def test_engine_arch_detection_retries_after_a_transient_failure(sup, monkeypatc
 
 
 class _FakeApi:
-    """Low-level streaming pull: yields the engine's real ``error`` entries."""
+    """Low-level streaming pull: yields the engine's real ``error`` entries, one call per pull."""
 
     def __init__(self, native: str | None, amd64: str | None) -> None:
         self._native, self._amd64 = native, amd64
+        self.calls: list[dict] = []
 
     def pull(self, image: str, **kwargs):
+        self.calls.append({"image": image, **kwargs})
         msg = self._amd64 if kwargs.get("platform") == "linux/amd64" else self._native
         yield {"status": "Pulling from x"}
         if msg:
             yield {"error": msg, "errorDetail": {"message": msg}}
-
-
-def _swallowed_404():
-    # What docker-py raises after a failed pull: the local lookup 404.
-    return ImageNotFound("404 Client Error: Not Found (no such image)")
 
 
 def _start_failing(sup, monkeypatch, client):
@@ -295,26 +292,24 @@ def _start_failing(sup, monkeypatch, client):
     return str(excinfo.value)
 
 
-def test_swallowed_pull_error_surfaces_the_real_engine_error(sup, monkeypatch):
-    """The 404 lookup is replaced by the engine's own pull error (auth/DNS/...), with no
-    architecture claim and the engine named in the technical details."""
-    client = _FakeClient(arch="aarch64", native_pull_error=_swallowed_404(),
-                          amd64_pull_error=_swallowed_404())
+def test_streamed_pull_error_surfaces_the_real_engine_error(sup, monkeypatch):
+    """The engine's own pull error (auth/DNS/...) is named, with no architecture claim and the
+    engine in the technical details; each pull is a single stream, never replayed."""
+    client = _FakeClient(arch="aarch64")
     client.api = _FakeApi("unauthorized: authentication required",
                           "unauthorized: authentication required")
     message = _start_failing(sup, monkeypatch, client)
 
     assert "unauthorized: authentication required" in message
-    assert "404 Client Error" not in message
     assert "no build for this host" not in message
     assert "engine: unix:///dev/null" in message
     assert "host architecture: arm64" in message or "host architecture: aarch64" in message
+    # native + one amd64 backstop attempt, nothing replayed
+    assert len(client.api.calls) == 2
 
 
 def test_no_build_for_this_host_only_when_the_manifest_list_lacks_the_platform(sup, monkeypatch):
-    """The registry/engine itself reporting a missing platform keeps the arch message."""
-    client = _FakeClient(arch="aarch64", native_pull_error=_swallowed_404(),
-                          amd64_pull_error=_swallowed_404())
+    client = _FakeClient(arch="aarch64")
     client.api = _FakeApi("no matching manifest for linux/arm64/v8 in the manifest list entries",
                           "network is unreachable")
     message = _start_failing(sup, monkeypatch, client)
@@ -322,15 +317,28 @@ def test_no_build_for_this_host_only_when_the_manifest_list_lacks_the_platform(s
     assert "no build for this host" in message
     assert "no matching manifest" in message
     assert "network is unreachable" in message
-    assert "engine: unix:///dev/null" in message
+    assert len(client.api.calls) == 2
 
 
-def test_swallowed_error_without_recoverable_stream_keeps_the_original_error(sup, monkeypatch):
-    """No low-level stream to replay: fall back to the original error, still no arch claim."""
-    client = _FakeClient(arch="aarch64", native_pull_error=_swallowed_404(),
-                          amd64_pull_error=_swallowed_404())
-    message = _start_failing(sup, monkeypatch, client)
+def test_streamed_error_is_not_masked_by_a_cached_image(sup, monkeypatch):
+    """A streamed arch error must trigger the amd64 refresh even when an image is cached."""
+    client = _FakeClient(arch="aarch64", cached_image=_FakeContainerObj())
+    client.api = _FakeApi("no matching manifest for linux/arm64/v8", None)
+    _wire(sup, client, monkeypatch)
+    sup.register("kali", image="ghcr.io/fredericowu/aw-app-kali-linux:latest", port=9000)
+    sup.start("kali")
 
-    assert "could not be pulled" in message
-    assert "no build for this host" not in message
-    assert "engine: unix:///dev/null" in message
+    assert [c.get("platform") for c in client.api.calls] == [None, "linux/amd64"]
+    assert client.runs
+
+
+def test_successful_amd64_backstop_after_unrecognised_error_starts(sup, monkeypatch):
+    """A successful amd64 pull keeps the current install going (no replay, no rollback)."""
+    client = _FakeClient(arch="aarch64")
+    client.api = _FakeApi("some novel engine wording", None)
+    _wire(sup, client, monkeypatch)
+    sup.register("kali", image="ghcr.io/fredericowu/aw-app-kali-linux:latest", port=9000)
+    sup.start("kali")
+
+    assert [c.get("platform") for c in client.api.calls] == [None, "linux/amd64"]
+    assert client.runs
