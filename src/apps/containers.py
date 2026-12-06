@@ -378,6 +378,39 @@ def _pull_ref(pull_client, ref: str, auth, engine_arch: str) -> None:
         raise
 
 
+def _real_pull_error(pull_client, ref: str, auth, platform: str | None = None) -> str | None:
+    """The engine's own pull failure text, or None when it cannot be recovered.
+
+    docker-py's ``images.pull`` discards the streamed ``error`` entries and then looks the image
+    up locally, so every failed pull surfaces as a 404 ``ImageNotFound`` about the *lookup* — auth,
+    DNS, network, disk and engine errors are all lost. Replaying the pull through the low-level
+    streaming API exposes the real message. Best-effort: any failure here just returns None.
+    """
+    api = getattr(pull_client, "api", None)
+    if api is None or not hasattr(api, "pull"):
+        return None
+    kwargs = {"stream": True, "decode": True, "auth_config": auth}
+    if platform:
+        kwargs["platform"] = platform
+    try:
+        for entry in api.pull(ref, **kwargs):
+            if isinstance(entry, dict) and (entry.get("error") or entry.get("errorDetail")):
+                detail = entry.get("errorDetail") or {}
+                return str(entry.get("error") or detail.get("message") or detail)
+    except Exception as exc:  # noqa: BLE001 — the engine's own transport/API error is the answer
+        return str(exc)
+    return None
+
+
+def _surface_pull_error(exc: Exception, pull_client, ref: str, auth, platform: str | None = None) -> Exception:
+    """Swap a swallowed-pull ``ImageNotFound``/404 for the engine's real pull error when recoverable."""
+    from docker.errors import NotFound
+    if not isinstance(exc, NotFound):
+        return exc
+    real = _real_pull_error(pull_client, ref, auth, platform)
+    return RuntimeError(real) if real else exc
+
+
 def _registry_auth(image: str) -> dict | None:
     """Credentials for pulling ``image``, or None to pull anonymously.
 
@@ -1089,7 +1122,7 @@ class ContainerSupervisor:
                 log.info("apps: pulling image %s for %s", ref, c.name)
                 pull_client.images.pull(ref, auth_config=auth)
         except Exception as exc:  # noqa: BLE001 — classified below
-            native_err = exc
+            native_err = _surface_pull_error(exc, pull_client, ref, auth)
             # A manifest-list arch mismatch on a non-amd64 engine means this
             # image simply has no build for this host — retry under
             # emulation BEFORE falling back to cache (not after): the native
@@ -1097,7 +1130,7 @@ class ContainerSupervisor:
             # ran first the very first emulated pull would freeze on
             # whatever got cached that one time, instead of refreshing on
             # every later restart the way a normal pull does.
-            if engine_arch and engine_arch != "amd64" and _is_arch_mismatch(exc):
+            if engine_arch and engine_arch != "amd64" and _is_arch_mismatch(native_err):
                 try:
                     log.warning(
                         "apps: %s has no %s build — pulling linux/amd64 under "
@@ -1105,7 +1138,8 @@ class ContainerSupervisor:
                     pull_client.images.pull(ref, platform="linux/amd64", auth_config=auth)
                     native_err = None
                 except Exception as exc2:  # noqa: BLE001
-                    amd64_err = exc2
+                    amd64_err = _surface_pull_error(
+                        exc2, pull_client, ref, auth, "linux/amd64")
 
         if native_err is not None:
             try:
@@ -1123,27 +1157,30 @@ class ContainerSupervisor:
                             ref, platform="linux/amd64", auth_config=auth)
                         native_err = None
                     except Exception as exc3:  # noqa: BLE001
-                        amd64_err = exc3
+                        amd64_err = _surface_pull_error(
+                            exc3, pull_client, ref, auth, "linux/amd64")
                 if native_err is not None:
-                    if amd64_err is not None:
-                        # An amd64 fallback was actually attempted (and
-                        # failed) — safe to name it as the cause.
+                    engine = (f"engine: unix://{self._socket}" if self._socket
+                              else "engine: default docker client")
+                    where = f" [{engine}; host architecture: {engine_arch or 'unknown'}]"
+                    if amd64_err is not None and _is_arch_mismatch(native_err):
+                        # The engine itself said the manifest list lacks this
+                        # platform, and the amd64 fallback failed too.
                         raise ContainerError(
                             f"image {ref} has no build for this host "
                             f"(host architecture {engine_arch}) and the "
                             f"linux/amd64 fallback could not be pulled — "
                             f"native pull: {native_err}; amd64 pull: {amd64_err}"
+                            f"{where}"
                         ) from native_err
-                    # No fallback was attempted at all — the host is
-                    # already amd64, or its arch could not be determined.
-                    # Blaming "no build for this host" here would be a
-                    # false architecture diagnosis for what is more likely
-                    # a bad tag, an auth failure, or a genuinely missing
-                    # image — name only what's true: the pull failed and
-                    # nothing is cached.
+                    # Anything else (auth, DNS, network, disk, engine down,
+                    # bad tag): name the engine's real pull error, not an
+                    # architecture diagnosis the registry never made.
+                    extra = (f"; amd64 fallback also failed: {amd64_err}"
+                             if amd64_err is not None else "")
                     raise ContainerError(
                         f"image {ref} could not be pulled and is not "
-                        f"cached locally — {native_err}"
+                        f"cached locally — {native_err}{extra}{where}"
                     ) from native_err
             else:
                 log.warning(

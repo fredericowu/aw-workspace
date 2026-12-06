@@ -266,3 +266,71 @@ def test_engine_arch_detection_retries_after_a_transient_failure(sup, monkeypatc
 
     assert sup._engine_arch(client) == ""  # first call: transient failure, not cached
     assert sup._engine_arch(client) == "arm64"  # second call: retried, and now succeeds
+
+
+class _FakeApi:
+    """Low-level streaming pull: yields the engine's real ``error`` entries."""
+
+    def __init__(self, native: str | None, amd64: str | None) -> None:
+        self._native, self._amd64 = native, amd64
+
+    def pull(self, image: str, **kwargs):
+        msg = self._amd64 if kwargs.get("platform") == "linux/amd64" else self._native
+        yield {"status": "Pulling from x"}
+        if msg:
+            yield {"error": msg, "errorDetail": {"message": msg}}
+
+
+def _swallowed_404():
+    # What docker-py raises after a failed pull: the local lookup 404.
+    return ImageNotFound("404 Client Error: Not Found (no such image)")
+
+
+def _start_failing(sup, monkeypatch, client):
+    _wire(sup, client, monkeypatch)
+    sup.register("kali", image="ghcr.io/fredericowu/aw-app-kali-linux:latest", port=9000)
+    from src.apps.containers import ContainerError
+    with pytest.raises(ContainerError) as excinfo:
+        sup.start("kali")
+    return str(excinfo.value)
+
+
+def test_swallowed_pull_error_surfaces_the_real_engine_error(sup, monkeypatch):
+    """The 404 lookup is replaced by the engine's own pull error (auth/DNS/...), with no
+    architecture claim and the engine named in the technical details."""
+    client = _FakeClient(arch="aarch64", native_pull_error=_swallowed_404(),
+                          amd64_pull_error=_swallowed_404())
+    client.api = _FakeApi("unauthorized: authentication required",
+                          "unauthorized: authentication required")
+    message = _start_failing(sup, monkeypatch, client)
+
+    assert "unauthorized: authentication required" in message
+    assert "404 Client Error" not in message
+    assert "no build for this host" not in message
+    assert "engine: unix:///dev/null" in message
+    assert "host architecture: arm64" in message or "host architecture: aarch64" in message
+
+
+def test_no_build_for_this_host_only_when_the_manifest_list_lacks_the_platform(sup, monkeypatch):
+    """The registry/engine itself reporting a missing platform keeps the arch message."""
+    client = _FakeClient(arch="aarch64", native_pull_error=_swallowed_404(),
+                          amd64_pull_error=_swallowed_404())
+    client.api = _FakeApi("no matching manifest for linux/arm64/v8 in the manifest list entries",
+                          "network is unreachable")
+    message = _start_failing(sup, monkeypatch, client)
+
+    assert "no build for this host" in message
+    assert "no matching manifest" in message
+    assert "network is unreachable" in message
+    assert "engine: unix:///dev/null" in message
+
+
+def test_swallowed_error_without_recoverable_stream_keeps_the_original_error(sup, monkeypatch):
+    """No low-level stream to replay: fall back to the original error, still no arch claim."""
+    client = _FakeClient(arch="aarch64", native_pull_error=_swallowed_404(),
+                          amd64_pull_error=_swallowed_404())
+    message = _start_failing(sup, monkeypatch, client)
+
+    assert "could not be pulled" in message
+    assert "no build for this host" not in message
+    assert "engine: unix:///dev/null" in message
