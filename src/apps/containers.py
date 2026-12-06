@@ -378,6 +378,29 @@ def _pull_ref(pull_client, ref: str, auth, engine_arch: str) -> None:
         raise
 
 
+def _pull_image(pull_client, ref: str, auth, platform: str | None = None) -> None:
+    """Pull ``ref`` in ONE attempt, raising the engine's own error on failure.
+
+    docker-py's ``images.pull`` discards the streamed ``error`` entries, then looks the image up
+    locally: a failed pull surfaces as a 404 about the *lookup* (auth/DNS/network/disk lost), or
+    even returns a stale cached image after a streamed error. Consuming the low-level stream
+    ourselves keeps the real message, never replays the pull, and never swallows an error.
+    A client without the low-level API (test fakes) falls back to ``images.pull``.
+    """
+    api = getattr(pull_client, "api", None)
+    if api is None or not hasattr(api, "pull"):
+        kwargs = {"platform": platform} if platform else {}
+        pull_client.images.pull(ref, auth_config=auth, **kwargs)
+        return
+    kwargs = {"stream": True, "decode": True, "auth_config": auth}
+    if platform:
+        kwargs["platform"] = platform
+    for entry in api.pull(ref, **kwargs):
+        if isinstance(entry, dict) and (entry.get("error") or entry.get("errorDetail")):
+            detail = entry.get("errorDetail") or {}
+            raise RuntimeError(str(entry.get("error") or detail.get("message") or detail))
+
+
 def _registry_auth(image: str) -> dict | None:
     """Credentials for pulling ``image``, or None to pull anonymously.
 
@@ -1087,7 +1110,7 @@ class ContainerSupervisor:
         try:
             if not pre_pulled:  # the versioned ref was already pulled by _resolve_image
                 log.info("apps: pulling image %s for %s", ref, c.name)
-                pull_client.images.pull(ref, auth_config=auth)
+                _pull_image(pull_client, ref, auth)
         except Exception as exc:  # noqa: BLE001 — classified below
             native_err = exc
             # A manifest-list arch mismatch on a non-amd64 engine means this
@@ -1097,12 +1120,12 @@ class ContainerSupervisor:
             # ran first the very first emulated pull would freeze on
             # whatever got cached that one time, instead of refreshing on
             # every later restart the way a normal pull does.
-            if engine_arch and engine_arch != "amd64" and _is_arch_mismatch(exc):
+            if engine_arch and engine_arch != "amd64" and _is_arch_mismatch(native_err):
                 try:
                     log.warning(
                         "apps: %s has no %s build — pulling linux/amd64 under "
                         "emulation for %s", ref, engine_arch, c.name)
-                    pull_client.images.pull(ref, platform="linux/amd64", auth_config=auth)
+                    _pull_image(pull_client, ref, auth, "linux/amd64")
                     native_err = None
                 except Exception as exc2:  # noqa: BLE001
                     amd64_err = exc2
@@ -1119,31 +1142,32 @@ class ContainerSupervisor:
                 # regardless of whether it drifts.
                 if amd64_err is None and engine_arch and engine_arch != "amd64":
                     try:
-                        pull_client.images.pull(
-                            ref, platform="linux/amd64", auth_config=auth)
+                        _pull_image(pull_client, ref, auth, "linux/amd64")
                         native_err = None
                     except Exception as exc3:  # noqa: BLE001
                         amd64_err = exc3
                 if native_err is not None:
-                    if amd64_err is not None:
-                        # An amd64 fallback was actually attempted (and
-                        # failed) — safe to name it as the cause.
+                    engine = (f"engine: unix://{self._socket}" if self._socket
+                              else "engine: default docker client")
+                    where = f" [{engine}; host architecture: {engine_arch or 'unknown'}]"
+                    if amd64_err is not None and _is_arch_mismatch(native_err):
+                        # The engine itself said the manifest list lacks this
+                        # platform, and the amd64 fallback failed too.
                         raise ContainerError(
                             f"image {ref} has no build for this host "
                             f"(host architecture {engine_arch}) and the "
                             f"linux/amd64 fallback could not be pulled — "
                             f"native pull: {native_err}; amd64 pull: {amd64_err}"
+                            f"{where}"
                         ) from native_err
-                    # No fallback was attempted at all — the host is
-                    # already amd64, or its arch could not be determined.
-                    # Blaming "no build for this host" here would be a
-                    # false architecture diagnosis for what is more likely
-                    # a bad tag, an auth failure, or a genuinely missing
-                    # image — name only what's true: the pull failed and
-                    # nothing is cached.
+                    # Anything else (auth, DNS, network, disk, engine down,
+                    # bad tag): name the engine's real pull error, not an
+                    # architecture diagnosis the registry never made.
+                    extra = (f"; amd64 fallback also failed: {amd64_err}"
+                             if amd64_err is not None else "")
                     raise ContainerError(
                         f"image {ref} could not be pulled and is not "
-                        f"cached locally — {native_err}"
+                        f"cached locally — {native_err}{extra}{where}"
                     ) from native_err
             else:
                 log.warning(
