@@ -141,16 +141,17 @@ Params: `paper_path` (string), `paper_text` (string), `verify_claims`
 | `extract` | `ref_extract` | | read the paper, call `workflow/reference-checker`, build the anchored ledger |
 | `crossmatch` | `ref_crossmatch` | extract | citations vs references, both ways, no model |
 | `acquire` | `ref_acquire` | extract | per reference: resolve, reuse or download + index, title check |
-| `verify` | `ref_verify` | acquire, crossmatch | per reference with a document: metadata comparison, quote checks, claim check |
-| `report` | `ref_report` | verify, crossmatch | deterministic report + completeness assertion |
+| `verify` | `ref_verify` | acquire, crossmatch | per reference with a document: identity, metadata comparison, quote checks. No model, no budget gate |
+| `claims` | `ref_claims` | verify | per reference with a document: one model call, budget-gated |
+| `report` | `ref_report` | verify, claims, crossmatch | deterministic report + completeness assertion |
 
-`acquire`, `verify`, `report` carry `on_upstream: "run"`; `acquire` and
-`verify` use `min_success: 0`. A run where every reference is missed is a
+`acquire`, `verify`, `claims`, `report` carry `on_upstream: "run"`; `acquire`,
+`verify` and `claims` use `min_success: 0`. A run where every reference is missed is a
 correct result, not a failed node.
 
 ### 4.4 Handlers: new module `research_search_app/pipeline_refcheck.py`
 
-Register the five kinds in `HANDLERS` (`pipeline_handlers.py:1778`). Keep the
+Register the six kinds in `HANDLERS` (`pipeline_handlers.py:1778`). Keep the
 pure functions (ledger building, matching, status rule, report render)
 separate from I/O so they are tested without a database, as
 `pipeline_engine.py` does for its state machine.
@@ -167,14 +168,34 @@ separate from I/O so they are tested without a database, as
   way `parse_dag_response` does.
 * **Anchoring, the anti-fabrication step for extraction.** Split the
   References section body (`citations._references_section`) into entries
-  deterministically (blank-line separated paragraphs). The **ledger is that
-  list**, keys `R01..Rnn` in document order. A model entry attaches its
+  deterministically. An entry starts at a non-blank line that follows a
+  blank line **or** opens with a list marker (`1.`, `1)`, `[1]`, `-`, `*`,
+  `•`); other lines continue the entry above them. So a numbered or bulleted
+  list with no blank lines splits per item, and a hard-wrapped entry stays
+  whole. The **ledger is that list**, keys `R01..Rnn` in document order. A model entry attaches its
   structured fields to the paragraph its `raw` matches (whitespace and
   markdown-emphasis normalized). A model entry matching no paragraph is
   dropped and listed under `extraction_notes.not_in_paper`. A paragraph no
   model entry matched stays in the ledger as `parse: "raw_only"` (DOI and
   year still regex-recovered). So the model can neither add a reference nor
   lose one.
+* **Boundary check, before any key is issued.** The split is only trusted
+  when nothing contradicts it. The node fails with
+  `ambiguous_reference_boundaries`, naming the paragraphs, and issues no
+  ledger when any of these holds:
+  * two or more model entries have a `raw` that is a proper substring of the
+    same split entry (the split merged several references);
+  * one model entry's `raw` spans two or more split entries (the split cut a
+    reference);
+  * a split entry carries more than one DOI, or more than one
+    `(YYYY)` / `(YYYY, Month)` year group at an author-list position
+    (start of a line inside the entry).
+
+  The last test needs no model, so it also guards the `raw_only` path. A
+  merged pair must never reach the report as one row: the completeness
+  assertion counts ledger keys and cannot see a reference that never got
+  one. `extraction_notes` records the split entry count and the model entry
+  count side by side.
 * Citations: keep a model citation only when its `sentence` is found verbatim
   in the body (same normalization); drop and list the others. Add every
   `citations._manual` parenthetical hit the model did not cover.
@@ -214,42 +235,69 @@ separate from I/O so they are tested without a database, as
 * Item `done`: `{document_id, md_path, reused, resolved: {source, paper_id,
   doi}, title_match}`. Item `failed` with one of: `not_found`,
   `no_downloadable_source` (book, HTML-only, Project Gutenberg),
-  `download`, `scanned_pdf`, `index`, `title_mismatch`. These codes are the
-  report's MISSED reasons.
+  `download`, `scanned_pdf`, `index`, `title_mismatch`. These codes, plus
+  `identity_unconfirmed` from the status rule, are the report's MISSED
+  reasons.
 * Record the reference on the run's paper ledger (`pipeline_papers`,
   `paper_key = R01...`) so `document_id` and human attachment have a home.
   `origin` has a CHECK of `('catalogue', 'corpus')`
   (`migrations/0017`, line 117): new migration `0022` widens it with
   `'reference'` and `'manual'`.
 
-**`ref_verify`** (per-item over references that have a document)
-* Metadata, no model. Compare the entry against (a) the Crossref record when
+**`ref_verify`** (per-item over references that have a document; no model.
+`run_map` is called with `unit_tokens` 0 and no `token_budget`, so no item
+is ever refused for budget)
+* Metadata. Compare the entry against (a) the Crossref record when
   the DOI resolved and (b) the document's own head text. Per field (authors'
   surnames, year, title, venue, volume, issue, pages, DOI): `match`,
   `mismatch` (with both values) or `not_checkable`.
 * Direct quotes, no model: every `quote` from the citing sentences through
   `pipeline_compare.verify_quote` (`pipeline_compare.py:44`) against the
   document markdown: `found` / `not_found`.
-* Claims, one call to `agent/research-reference-verifier` when
-  `verify_claims`: the reference, its citing sentences, the document text
+* **Identity, the positive evidence a `verified` needs.** `title_check`
+  counts title tokens anywhere in the first 4,000 characters
+  (`pipeline_handlers.py:357`), so a document that merely discusses the
+  cited work passes it. `identity` is `confirmed` only when the document's
+  **own** text supports it:
+  * the entry's DOI is printed in the document's head text; or
+  * the entry's title appears in the document's head as one contiguous
+    normalized phrase (not a bag of tokens), and the first author's surname
+    or the year is also `match` against the head.
+
+  A Crossref record agreeing with the entry shows the citation is real, not
+  that this file is that work: it never sets `identity`. Anything else is
+  `identity: "unconfirmed"`.
+
+**`ref_claims`** (per-item over references that have a `verify` result;
+skipped as a whole when `verify_claims` is false)
+* One call to `agent/research-reference-verifier`: the reference, its citing sentences, the document text
   (full markdown up to `llm_max_input_chars`; above that, head plus the top
   chunks per citing sentence from the vector store, filtered to this
   document). Answer per sentence: `supported` / `not_supported` /
   `not_addressed`, with an `evidence_quote`. **The app keeps a `supported`
   only when `verify_quote` finds that evidence quote in the document;
-  otherwise the claim is recorded as `unverified_evidence`.** Token budget
-  through `run_map(token_budget=..., count_usage=True)`.
-* A failed model call fails only the claim part: metadata and quote results
-  are stored and the claims read `not_checked` with the reason.
+  otherwise the claim is recorded as `unverified_evidence`.**
+* Budget: `run_map(token_budget=..., unit_tokens=<estimate per reference>,
+  count_usage=True)`. `unit_tokens` must be a positive estimate: the gate
+  admits or skips a whole item before its handler starts, and a unit costing
+  0 is never refused (`pipeline_engine.py:808-815`, `admit` at `:835`). That
+  all-or-nothing gate is why the claim call is its own node: in one node, an
+  exhausted budget would skip the metadata and quote checks too.
+* A failed or budget-skipped item touches only the claims: the reference
+  keeps its `verify` result and status, and its claims read `not_checked`
+  with the reason (`budget`, or the call's error).
 
 **Status rule** (one pure function, the only place a status is decided):
 
-* `verified`: a library document is attached, the title guard passed, and no
-  compared field is `mismatch`.
-* `mismatch`: a library document is attached, at least one field differs
-  (listed with both values).
+* `verified`: a library document is attached, the title guard passed,
+  `identity` is `confirmed`, and no compared field is `mismatch`.
+* `mismatch`: a library document is attached, `identity` is `confirmed`, and
+  at least one field differs (listed with both values).
 * `missed`: no document, with the acquire error code and a "what to upload"
-  hint.
+  hint; **or** a document is attached but `identity` is `unconfirmed`
+  (code `identity_unconfirmed`, document id shown). All fields
+  `not_checkable` is therefore `missed`, never `verified`. This holds for
+  downloads and manual attachments alike.
 
 Claim and quote results are reported per reference beside the status. They do
 not turn a real, correctly cited reference into a missed one.
@@ -273,8 +321,8 @@ not turn a real, correctly cited reference into a missed one.
 * `pipeline_engine.create_run` (`:1105`) requires a `topic`: derive it from
   the paper's first heading, else the file name.
 * `pipeline_engine.estimate` (`:1315`) and `LLM_KINDS`: must return a sane
-  estimate for the new kinds (one extraction call + at most one call per
-  reference).
+  estimate for the new kinds (one extraction call in `ref_extract` + at most
+  one call per reference in `ref_claims`; `ref_verify` is not an LLM kind).
 * `pipeline_handlers.report_markdown` (`:1671`) and `compose_result`
   (`:1453`) assume a matrix node. For a `reference-check` run, `GET
   /pipeline/runs/{id}/report` returns the `ref_report` markdown and `/result`
@@ -296,11 +344,31 @@ New `POST /pipeline/runs/{run_id}/references/{ref_key}/source` and MCP tool
   (`paths.is_within_downloads`, `paths.py:108`), indexed through
   `ingest.index_paper` (`ingest.py:53`) with `source="manual"`.
 
-It writes `document_id` and `origin='manual'` on the reference's ledger row,
-requeues that reference's `acquire` and `verify` items, and calls
-`pipeline_engine.retry(run_id, "acquire")` (`:1178`), which re-runs only the
-non-done items and resets `verify`'s node row and `report`. A manually
-attached document goes through the same title guard and metadata comparison;
+The existing `pipeline_engine.retry(run_id, "acquire")` (`:1178`) cannot be
+used for this: it requeues **every** failed item of the node, and `run_map`
+re-runs every item that is not `done` (`todo`, `pipeline_engine.py:898`), so
+attaching R01 would re-download R02. It also only returns a driver id; the
+API starts the driver separately (`_start_driver`, `api/pipelines.py:102`).
+
+New engine function `recheck_reference(db, run_id, ref_key) -> driver_id`,
+in this order:
+
+1. `store.claim(run_id, driver_id, from_states=("done", "failed",
+   "cancelled"))` **first**; on failure raise the same `conflict` as `retry`.
+   No row is changed before the claim is won.
+2. Write `document_id` and `origin='manual'` on the reference's ledger row.
+3. Set the `ref_key` item to `queued` in `acquire`, `verify` and `claims`,
+   whatever its state (a `done` verdict must not survive a new source). No
+   other item is touched.
+4. Queue the `acquire`, `verify`, `claims` and `report` node rows.
+5. Record the target on the run (`recheck_keys: [ref_key]`, coder picks the
+   column). While it is set, the three per-item handlers pass **only** those
+   keys to `run_map`; node totals still come from all item rows. An ordinary
+   `retry` clears it; the next attachment overwrites it.
+
+The route and the MCP tool validate the body, index a `pdf_path` **before**
+step 1 (indexing does not need the run), then go through `_start_driver`
+(`eng._spawn`) so a driver actually runs. A manually attached document goes through the same title guard and metadata comparison;
 it is not trusted more than a download. Browser upload button: not in this
 card.
 
@@ -331,7 +399,9 @@ card.
    cancelled and running items (`pipeline_engine.py:1197`) and `reset_nodes`
    (`:663`) resets node rows only. After a manual attachment that replaces a
    `mismatch`, the old `verify` item is still `done` with the old verdict
-   unless 4.6 requeues it explicitly.
+   unless 4.6 requeues it explicitly. The reverse trap: `run_map` re-runs
+   every non-`done` item it is handed, so a node re-run without
+   `recheck_keys` retries all missed references.
 3. **AP-MT answers 200 for a failed run.** Use the remint wrapper and check
    `aw_status`, as `_call_analyst` does (`pipeline_handlers.py:1245`).
 4. **API key scope.** Without 4.2 every call to the new workflow and agent
@@ -371,14 +441,23 @@ research-search --update`:
 4. Every `verified` row has a `document_id` that `get_indexed_paper`
    resolves, and a DOI URL when the reference has a DOI. Connolly 2020,
    Courtright and Caplan 2020 and Lutz and Knop 2020 are `reused`.
-5. Every reference with no library document is `missed` with a reason code.
+5. Every reference with no library document, or whose document's identity
+   is unconfirmed, is `missed` with a reason code.
    Turkle 2015 and Zomorodi 2017 (books, no DOI) and Mahaffy 2021 (Gutenberg)
    are expected there unless a PDF is attached.
 6. The cross-match section lists citations without a reference and
    references never cited (either list may be empty, both must be present).
 7. `attach_reference_source` on one missed reference, then the run finishes
    again with that reference re-evaluated and the other 11 `acquire` items
-   untouched (no new download attempts for them).
+   untouched (no new download attempts for them). Endpoint test with two
+   missed references: attach one, assert the run goes `running` (a driver
+   started) and the other item's `attempts` and `state` are unchanged.
 8. Unit tests: ledger anchoring (a fabricated model entry is dropped, an
-   unmatched paragraph is kept), status rule, completeness assertion failing
-   on a dropped key, all-missed run still reports.
+   unmatched paragraph is kept); a numbered list with entries on adjacent
+   lines yields one ledger row each and both reach the report; a merged pair
+   fails with `ambiguous_reference_boundaries`; status rule, including a
+   document with every field `not_checkable` ending `missed`
+   (`identity_unconfirmed`); completeness assertion failing on a dropped
+   key; all-missed run still reports; with the budget exhausted, every
+   acquired reference still has metadata and quote results and its claims
+   read `not_checked: budget`.
