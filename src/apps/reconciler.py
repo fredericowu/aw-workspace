@@ -1256,6 +1256,25 @@ class Reconciler:
         # Left inline, a boot-time reconcile over ~47 apps put dozens of
         # blocking DB round-trips on the one thread that serves every request,
         # freezing unrelated requests for seconds right after boot.
+        # A convergence/audit-driven install (write_cloud=False: boot reconcile,
+        # the 900s pass, activation_audit's I1 repair) carries a spec.config
+        # snapshotted BEFORE the fetch/deps/load above — many seconds. A
+        # save_app_config that landed meanwhile wrote the durable snapshot
+        # first, so it is fresher than the spec; persisting spec.config as-is
+        # silently reverts it (planned_intake_live true->false, 2026-12-08).
+        # Re-read just before persisting and let a non-empty snapshot win.
+        if not write_cloud:
+            fresh = await asyncio.to_thread(config_store.load, manifest.id)
+            if fresh and fresh != spec.config:
+                log.info("apps: %s config changed during its install — keeping "
+                         "the newer saved values", manifest.id)
+                spec.config = fresh
+                # The loaded app got the stale dict; converge it in place.
+                live = self.runtime.get(manifest.id)
+                if live is not None:
+                    live.config = dict(fresh)
+                    live.ctx.config.clear()
+                    live.ctx.config.update(fresh)
         await asyncio.to_thread(self.local.upsert, spec, package_dir)
         # Refresh the snapshot from whatever this install actually resolved,
         # so an app configured before this mechanism existed is protected by

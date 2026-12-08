@@ -1769,3 +1769,37 @@ def test_boot_starts_the_gateway_rescan_watchdog_while_the_pass_is_still_running
         await asyncio.wait_for(task, timeout=10)
 
     _async(run())
+
+
+def test_audit_install_does_not_revert_config_saved_mid_install(tmp_path, monkeypatch):
+    """Card 4305bf3b: an install with write_cloud=False (activation_audit I1
+    repair / convergence) holds a spec.config snapshotted before a slow
+    fetch+load. A config save landing mid-install must survive in the file,
+    the local mirror and the loaded config — not be reverted to the stale spec.
+    """
+    from src.apps import config_store
+
+    monkeypatch.setenv("AW_WORKSPACE_HOME", str(tmp_path / "home"))
+    repo = _make_app_repo(tmp_path)
+    host, rt, rc = _reconciler(tmp_path, monkeypatch, FakeCloud())
+    real_load = rt.load
+
+    async def slow_load(*a, **kw):
+        loaded = await real_load(*a, **kw)
+        # The operator's save (routes.save_app_config order: file, then mirror).
+        config_store.save("widget", {"flag": True})
+        rc.local.rows.setdefault("widget", {})["config"] = {"flag": True}
+        await asyncio.sleep(0)
+        return loaded
+
+    monkeypatch.setattr(rt, "load", slow_load)
+
+    async def run():
+        await rc.install(AppSpec(app_id="widget", repo=repo, ref="main",
+                                 config={"flag": False}), write_cloud=False)
+        assert config_store.load("widget") == {"flag": True}
+        assert rc.local.rows["widget"]["config"] == {"flag": True}
+        assert rt.get("widget").config == {"flag": True}
+        assert rt.get("widget").ctx.config == {"flag": True}
+
+    _async(run())
