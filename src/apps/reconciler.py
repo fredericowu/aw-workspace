@@ -1178,6 +1178,9 @@ class Reconciler:
         spec.app_id = manifest.id
         if not spec.version:
             spec.version = manifest.version
+        # What the durable snapshot holds as THIS install begins (see the
+        # mid-install check below).
+        baseline = config_store.load(manifest.id)
         # Nothing on this path carries config unless a caller supplied it: a
         # marketplace-catalog row has none, a dependency row has none, and a
         # fresh install after a delete has none — so without this the app
@@ -1256,12 +1259,51 @@ class Reconciler:
         # Left inline, a boot-time reconcile over ~47 apps put dozens of
         # blocking DB round-trips on the one thread that serves every request,
         # freezing unrelated requests for seconds right after boot.
+        # A convergence/audit-driven install (write_cloud=False: boot reconcile,
+        # the 900s pass, activation_audit's I1 repair) carries a spec.config
+        # resolved BEFORE the fetch/deps/load above — many seconds. A
+        # save_app_config that landed meanwhile wrote the durable snapshot
+        # first (file, then mirror), so persisting spec.config as-is silently
+        # reverts it (planned_intake_live true->false, 2026-12-08). Evidence of
+        # a save is the snapshot CHANGING since this install began
+        # (``baseline``) — not merely differing from spec.config, which is
+        # also true for an upgrade whose desired config legitimately differs
+        # from the outgoing app's snapshot.
+        def _saved_mid_install() -> dict[str, Any] | None:
+            if write_cloud:
+                return None
+            now = config_store.load(manifest.id)
+            return now if now and now != baseline else None
+
+        async def _adopt(fresh: dict[str, Any]) -> None:
+            log.info("apps: %s config was saved during its install — keeping "
+                     "the newer saved values", manifest.id)
+            spec.config = fresh
+            live = self.runtime.get(manifest.id)
+            if live is not None:  # the loaded app got the stale dict
+                live.config = dict(fresh)
+                live.ctx.config.clear()
+                live.ctx.config.update(fresh)
+
+        fresh = await asyncio.to_thread(_saved_mid_install)
+        if fresh:
+            await _adopt(fresh)
         await asyncio.to_thread(self.local.upsert, spec, package_dir)
+        # A save can also land during the upsert await above: re-check, and if
+        # so converge the mirror onto it too.
+        fresh = await asyncio.to_thread(_saved_mid_install)
+        if fresh and fresh != spec.config:
+            await _adopt(fresh)
+            await asyncio.to_thread(self.local.upsert, spec, package_dir)
         # Refresh the snapshot from whatever this install actually resolved,
         # so an app configured before this mechanism existed is protected by
         # the first reconcile that loads it, not only by its next config save.
         # No-ops when spec.config is empty, so it can never blank a good file.
-        config_store.save(manifest.id, spec.config)
+        # The check and the write are one synchronous step (no await between),
+        # so within this worker nothing interleaves; a save in ANOTHER worker
+        # inside that microsecond window is the one residual race.
+        if _saved_mid_install() is None:
+            config_store.save(manifest.id, spec.config)
         if write_cloud and self.cloud.configured:
             try:
                 await asyncio.to_thread(
