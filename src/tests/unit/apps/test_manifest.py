@@ -547,3 +547,32 @@ def test_mcp_indexing_must_be_a_list():
     bad = _m(contributes={"mcp": {"indexing": {"write_secret": False}}}, permissions=[])
     with pytest.raises(ManifestError, match="contributes.mcp.indexing must be a list"):
         validate_manifest(bad)
+
+
+def _with_chrome(value):
+    d = copy.deepcopy(VALID)
+    d["contributes"]["window_chrome"] = value
+    return d
+
+
+def test_open_in_new_window_defaults_to_true():
+    assert validate_manifest(copy.deepcopy(VALID)).open_in_new_window is True
+
+
+def test_open_in_new_window_can_be_opted_out():
+    m = validate_manifest(_with_chrome({"open_in_new_window": False}))
+    assert m.open_in_new_window is False
+
+
+@pytest.mark.parametrize("bad", ["false", 0, None, "no"])
+def test_open_in_new_window_must_be_a_real_boolean(bad):
+    if bad is None:
+        pytest.skip("null means unset")
+    with pytest.raises(ManifestError, match="open_in_new_window"):
+        validate_manifest(_with_chrome({"open_in_new_window": bad}))
+
+
+@pytest.mark.parametrize("bad", ["x", [], True])
+def test_window_chrome_must_be_an_object(bad):
+    with pytest.raises(ManifestError, match="window_chrome"):
+        validate_manifest(_with_chrome(bad))

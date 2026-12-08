@@ -17,6 +17,7 @@ from typing import Any
 from src.apps.agents import KINDS as AGENT_KINDS
 from src.apps.capabilities import is_valid_capability
 from src.apps.app_events import validate_event_hooks
+from src.apps.window_chrome import open_in_new_window_enabled, validate_window_chrome
 
 # slug rule (ADR Decision 8): the namespace key for routes/tables/commands/...
 SLUG_RE = re.compile(r"^[a-z][a-z0-9-]{1,40}$")
@@ -145,6 +146,11 @@ class Manifest:
     @property
     def event_hooks(self) -> list[dict[str, Any]]:
         return list(self.contributes.get("event_hooks", []))
+
+    @property
+    def open_in_new_window(self) -> bool:
+        """App-level opt-out of the generic "Open in new window" titlebar action."""
+        return open_in_new_window_enabled(self.contributes)
 
     @property
     def launchable_windows(self) -> list[dict[str, Any]]:
@@ -1426,6 +1432,10 @@ def validate_manifest(data: dict[str, Any]) -> Manifest:
 
     try:
         validate_event_hooks(contributes, slug, permissions)
+    except ValueError as exc:
+        raise ManifestError(str(exc)) from exc
+    try:
+        validate_window_chrome(contributes)
     except ValueError as exc:
         raise ManifestError(str(exc)) from exc
     declared_window_ids = {

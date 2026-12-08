@@ -43,6 +43,7 @@ from src.apps.agents_md import AgentsMdError, AgentsMdRegistry
 from src.apps.journal import ActionJournal
 from src.apps.manifest import PUBLIC_PATHS_APPROVED_KEY, Manifest, load_manifest
 from src.apps.proxy import ContainerReverseProxy
+from src.apps.window_chrome import stamp_window
 from src.apps.secret_store import SecretStore
 from src.apps.services import ServiceSupervisor
 from src.apps import skill_sources
@@ -947,7 +948,8 @@ class AppRuntime:
         for app in self._apps.values():
             slug = app.manifest.id
             for win in app.manifest.windows:
-                windows.append(self._resolve_window(app, {"app": slug, **win}))
+                resolved = self._resolve_window(app, {"app": slug, **win})
+                windows.append(stamp_window(slug, app.manifest.contributes, resolved))
             for entry in app.manifest.nav:
                 nav.append({"app": slug, **entry})
             for panel in app.manifest.settings_panels:
