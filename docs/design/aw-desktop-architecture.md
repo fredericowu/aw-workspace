@@ -45,9 +45,7 @@ calls out. The main process:
 
 ### Backend dependency: NATIVE_CLIENTS
 
-The Google SSO handoff needs exactly one change on `aw-backend`:
-`"mac": "awdesktop://auth"` added to `NATIVE_CLIENTS` in
-`src/api/native_oauth_handoff.py` in `fredericowu/aw-backend`. Without it, the
-Google SSO button will open the browser but the sign-in
-sheet will never come back (a wrong/missing scheme doesn't error: see that
-file's own warning).
+The Google SSO handoff needs no further backend change: `"mac": "awdesktop://auth"`
+is already in `NATIVE_CLIENTS` in `src/api/native_oauth_handoff.py` in
+`fredericowu/aw-backend`. Keep it there: a wrong or missing scheme does not
+error, the sign-in sheet just never comes back (see that file's own warning).

@@ -12,18 +12,36 @@ The low-storage notice appears when the machine has less than 10 GiB free
 (`ENGINE_MIN_FREE_BYTES`). On a 40 GiB machine the core image, a Kali app
 (about 12.6 GB) and code-server leave about 13 GiB, so it trips quickly.
 
-Grow an existing machine by hand (it can only grow, and must be stopped; quit
-AW Desktop first). `<id>` is the workspace folder under `~/.awd/`, and `podman`
-is the one bundled in the app at `Contents/Resources/engine/bin/podman`:
+Prefer the in-app Grow disk control (next section). It takes the larger of the
+saved setting and the raw image size as the size to grow from, so a half-done
+resize cannot be truncated.
+
+If you must grow by hand (it can only grow, and must be stopped; quit AW Desktop
+first), run podman with the same environment AW Desktop gives it, not your shell's
+(`podmanEnv` in `src/main/localRuntime.ts`, `env` in `src/main/enginePlatform.ts`).
+Inheriting `XDG_CONFIG_HOME` can make `machine list` omit the workspace machine.
+`<id>` is the workspace folder under `~/.awd/`, and `podman` is the one bundled in
+the app at `Contents/Resources/engine/bin/podman`:
 
 ```bash
-export HOME=~/.awd/<id>/home
-podman machine list                                  # note the name and DISK SIZE
-podman machine stop aw-<id>
-podman machine set --disk-size 80 aw-<id>            # GiB, larger than the current size
-podman machine start aw-<id>
-podman machine ssh aw-<id> df -h /var                # the filesystem grows on boot
+ENGINE=/Applications/AW\ Desktop.app/Contents/Resources/engine   # adjust to your install
+H=~/.awd/<id>/home
+pm() { env -i HOME="$H" TMPDIR="${TMPDIR:-/tmp}" PATH="$ENGINE/bin:/usr/bin:/bin" \
+  CONTAINERS_MACHINE_PROVIDER=libkrun CONTAINERS_HELPER_BINARY_DIR="$ENGINE/bin" \
+  "$ENGINE/bin/podman" "$@"; }
+pm machine list                                      # note the name and DISK SIZE
+# BOTH sizes must be below the target. A failed resize can leave the raw image
+# larger than the saved setting; setting a smaller size then truncates it (data loss).
+find "$H" -name 'aw-<id>*.raw' -exec ls -lh {} +     # apparent size of the raw image
+# Only continue if the target (GiB) is larger than DISK SIZE and the raw image size.
+pm machine stop aw-<id>
+pm machine set --disk-size 80 aw-<id>
+pm machine start aw-<id>
+pm machine ssh aw-<id> df -h /var                    # the filesystem grows on boot
 ```
+
+`CONTAINERS_MACHINE_PROVIDER` follows the CPU (`provider` in
+`src/main/enginePlatform.ts`): `libkrun` on Apple Silicon, `applehv` on Intel.
 
 Data is kept: only the virtual disk's ceiling changes. The host volume must
 have room for what the VM actually uses, not for the full size.
