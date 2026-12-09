@@ -79,6 +79,21 @@ def app_public_url(app_id: str) -> str:
     return f"https://{app_id}.app.{slug}.{workspace_url.base_domain()}"
 
 
+def workspace_public_url() -> str:
+    """The workspace UI's own external origin, ``https://<slug>.<base_domain>``.
+
+    Empty when the slug is unknown. Exists so an embedded app can name
+    exactly this workspace (e.g. as a CSP ``frame-ancestors`` entry) rather
+    than a wildcard that would also admit sibling workspaces.
+    """
+    from src.api import workspace_url
+
+    slug = os.environ.get(workspace_url.SLUG_ENV_VAR, "").strip()
+    if not slug:
+        return ""
+    return f"https://{slug}.{workspace_url.base_domain()}"
+
+
 def app_data_owner(app_id: str) -> tuple[int, int]:
     """``(uid, gid)`` currently owning this app's ``$AW_APP_DATA`` directory.
 
@@ -189,6 +204,8 @@ def expand_env(env: dict[str, Any] | None, config: dict[str, Any] | None,
       URL, its host token).
     * ``${app.url}``      — this app's own external URL, composed from the
       workspace slug and base domain (see :func:`app_public_url`).
+    * ``${app.workspace_url}`` — the workspace UI's own origin
+      (``https://<slug>.<base_domain>``), e.g. for a ``frame-ancestors`` entry.
     * ``${app.event_token}`` / ``${app.event_url}`` — this app's scoped
       credential and endpoint for manifest-declared shell events. These are
       primarily useful in ``mcp.template.json`` for a stdio MCP process that
@@ -246,6 +263,8 @@ def expand_value(raw: str, config: dict[str, Any] | None,
         if kind == "app":
             if name == "url":
                 return app_public_url(app_id)
+            if name == "workspace_url":
+                return workspace_public_url()
             if name in ("event_token", "event_url"):
                 # Lazy import: app_events imports workspace_host from this
                 # module when it builds the URL.

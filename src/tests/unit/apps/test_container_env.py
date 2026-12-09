@@ -96,6 +96,20 @@ def test_app_url_is_dropped_when_the_workspace_slug_is_unknown(monkeypatch):
     assert expand_env({"SITE": "${app.url}"}, {}, "crispal") == {}
 
 
+def test_app_workspace_url_is_the_exact_workspace_ui_origin(monkeypatch):
+    monkeypatch.setenv("AW_WORKSPACE", "aw")
+    monkeypatch.setenv("AW_WORKSPACE_BASE_DOMAIN", "workspace.aw.tekflox.com")
+    assert expand_env({"FA": "${config.fa|app.workspace_url}"}, {}, "kali-linux") == {
+        "FA": "https://aw.workspace.aw.tekflox.com"}
+    assert expand_env({"FA": "${config.fa|app.workspace_url}"},
+                      {"fa": "https://x.example"}, "kali-linux") == {"FA": "https://x.example"}
+
+
+def test_app_workspace_url_is_dropped_when_the_slug_is_unknown(monkeypatch):
+    monkeypatch.delenv("AW_WORKSPACE", raising=False)
+    assert expand_env({"FA": "${app.workspace_url}"}, {}, "kali-linux") == {}
+
+
 def test_an_explicit_config_value_wins_over_the_derived_url(monkeypatch):
     monkeypatch.setenv("AW_WORKSPACE", "aw")
     monkeypatch.setenv("AW_WORKSPACE_BASE_DOMAIN", "workspace.aw.tekflox.com")
