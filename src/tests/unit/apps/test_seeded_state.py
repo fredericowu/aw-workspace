@@ -241,6 +241,61 @@ def test_a_new_manifest_boolean_field_does_not_replace_a_true_live_value():
     assert changes == {}
 
 
+def test_a_new_manifest_params_fills_the_normalized_blank_default():
+    """PR Closer regression: the old baseline had no ``params``; the live row
+    read back as the normalized default ``{"builtin_tools": []}``. That is not
+    an operator override, so the manifest's params must be applied."""
+    old = {"slug": "pr-closer", "name": "PR Closer"}
+    seeded_state.record("app", "tasks", "pr-closer", old)
+    live = {**old, "params": {"builtin_tools": []}}
+    params = {"builtin_tools": ["Read", "Bash"], "allowed_tools": ["Read"]}
+
+    changes = seeded_state.updatable_fields(
+        "app", "tasks", "pr-closer", {**old, "params": params}, live)
+
+    assert changes == {"params": params}
+
+
+@pytest.mark.parametrize("live_params", [
+    {"builtin_tools": ["Read"]},
+    {"builtin_tools": [], "dangerous_skip_permissions": True},
+    {"builtin_tools": [], "dangerous_skip_permissions": False},
+    {"cli": "codex"},
+])
+def test_a_new_manifest_params_does_not_replace_a_real_operator_override(live_params):
+    old = {"slug": "pr-closer", "name": "PR Closer"}
+    seeded_state.record("app", "tasks", "pr-closer", old)
+    live = {**old, "params": live_params}
+
+    changes = seeded_state.updatable_fields(
+        "app", "tasks", "pr-closer",
+        {**old, "params": {"builtin_tools": ["Read", "Bash"]}}, live)
+
+    assert changes == {}
+
+
+def test_params_recovers_a_baseline_advanced_past_the_blank_default():
+    """Rows hit by the old reconcile: baseline already holds the manifest's
+    params, live is still the normalized default. Must be written."""
+    params = {"builtin_tools": ["Read", "Bash"]}
+    spec = {"slug": "pr-closer", "params": params}
+    seeded_state.record("app", "tasks", "pr-closer", spec)
+    live = {"slug": "pr-closer", "params": {"builtin_tools": []}}
+
+    assert seeded_state.updatable_fields(
+        "app", "tasks", "pr-closer", spec, live) == {"params": params}
+
+
+def test_params_recovery_leaves_a_real_edit_alone():
+    params = {"builtin_tools": ["Read", "Bash"]}
+    spec = {"slug": "pr-closer", "params": params}
+    seeded_state.record("app", "tasks", "pr-closer", spec)
+    live = {"slug": "pr-closer", "params": {"builtin_tools": ["Read"]}}
+
+    assert seeded_state.updatable_fields(
+        "app", "tasks", "pr-closer", spec, live) == {}
+
+
 # --- the caller, where the bootstrap deadlock actually lived ------------------
 
 
