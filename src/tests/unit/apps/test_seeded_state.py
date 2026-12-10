@@ -259,6 +259,7 @@ def test_a_new_manifest_params_fills_the_normalized_blank_default():
 @pytest.mark.parametrize("live_params", [
     {"builtin_tools": ["Read"]},
     {"builtin_tools": [], "dangerous_skip_permissions": True},
+    {"builtin_tools": [], "dangerous_skip_permissions": False},
     {"cli": "codex"},
 ])
 def test_a_new_manifest_params_does_not_replace_a_real_operator_override(live_params):
@@ -271,6 +272,28 @@ def test_a_new_manifest_params_does_not_replace_a_real_operator_override(live_pa
         {**old, "params": {"builtin_tools": ["Read", "Bash"]}}, live)
 
     assert changes == {}
+
+
+def test_params_recovers_a_baseline_advanced_past_the_blank_default():
+    """Rows hit by the old reconcile: baseline already holds the manifest's
+    params, live is still the normalized default. Must be written."""
+    params = {"builtin_tools": ["Read", "Bash"]}
+    spec = {"slug": "pr-closer", "params": params}
+    seeded_state.record("app", "tasks", "pr-closer", spec)
+    live = {"slug": "pr-closer", "params": {"builtin_tools": []}}
+
+    assert seeded_state.updatable_fields(
+        "app", "tasks", "pr-closer", spec, live) == {"params": params}
+
+
+def test_params_recovery_leaves_a_real_edit_alone():
+    params = {"builtin_tools": ["Read", "Bash"]}
+    spec = {"slug": "pr-closer", "params": params}
+    seeded_state.record("app", "tasks", "pr-closer", spec)
+    live = {"slug": "pr-closer", "params": {"builtin_tools": ["Read"]}}
+
+    assert seeded_state.updatable_fields(
+        "app", "tasks", "pr-closer", spec, live) == {}
 
 
 # --- the caller, where the bootstrap deadlock actually lived ------------------

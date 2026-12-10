@@ -213,23 +213,25 @@ def forget(app_id: str) -> None:
         _write(state)
 
 
+#: What the platform reads back for an agent ``params`` nobody configured.
+_PARAMS_DEFAULT = {"builtin_tools": []}
+
+
 def _is_blank_default(value: Any) -> bool:
     """Whether ``value`` is what the platform fills in for an untouched field.
 
-    Beyond the scalar empties, a dict whose every value is itself blank counts:
-    the platform normalizes an absent ``params`` to ``{"builtin_tools": []}``
-    on read, which is nonempty to ``== {}`` yet carries no configuration. Read
-    as an operator override it pinned PR Closer's ``params`` stale — the field
-    was skipped and ``record`` then advanced the baseline past it. Any real
-    setting (a nonempty list, ``True``, a string) still reads as an override.
-    A deliberate operator ``{"builtin_tools": []}`` is indistinguishable from
-    the default; that is accepted, the manifest only fills it once.
+    Beyond the scalar empties, the exact normalized ``params`` default
+    ``{"builtin_tools": []}`` counts: it is nonempty to ``== {}`` yet carries
+    no configuration, and read as an operator override it pinned PR Closer's
+    ``params`` stale. The match is exact on purpose — any other key, even an
+    explicit ``dangerous_skip_permissions: false``, is a real setting (the
+    update replaces the whole dict and the runner defaults a missing key to
+    ``true``), so it stays an override. A deliberate operator
+    ``{"builtin_tools": []}`` is indistinguishable from the default and is
+    accepted as such.
     """
-    if value is None or value is False or value in ("", [], {}):
-        return True
-    if isinstance(value, dict):
-        return all(_is_blank_default(v) for v in value.values())
-    return False
+    return (value is None or value is False or value in ("", [], {})
+            or value == _PARAMS_DEFAULT)
 
 
 def updatable_fields(app_id: str, kind: str, key: str,
@@ -271,6 +273,16 @@ def updatable_fields(app_id: str, kind: str, key: str,
                 out[field] = new_value
             continue
         if field not in live:
+            continue
+        if (field == "params" and live.get(field) == _PARAMS_DEFAULT
+                and fingerprint(new_value) == was
+                and new_value != _PARAMS_DEFAULT):
+            # Recovery: the old reconcile skipped this blank default as an
+            # override, then advanced the baseline to the manifest anyway, so
+            # the live row can never match what was "seeded". Live still being
+            # the untouched default while the baseline claims the manifest
+            # value is that bug's signature, not a hand edit.
+            out[field] = new_value
             continue
         if fingerprint(live.get(field)) != was:
             log.info("seeded_state: %s %s/%s field %r was edited by hand — leaving it",
