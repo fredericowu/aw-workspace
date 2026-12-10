@@ -241,6 +241,38 @@ def test_a_new_manifest_boolean_field_does_not_replace_a_true_live_value():
     assert changes == {}
 
 
+def test_a_new_manifest_params_fills_the_normalized_blank_default():
+    """PR Closer regression: the old baseline had no ``params``; the live row
+    read back as the normalized default ``{"builtin_tools": []}``. That is not
+    an operator override, so the manifest's params must be applied."""
+    old = {"slug": "pr-closer", "name": "PR Closer"}
+    seeded_state.record("app", "tasks", "pr-closer", old)
+    live = {**old, "params": {"builtin_tools": []}}
+    params = {"builtin_tools": ["Read", "Bash"], "allowed_tools": ["Read"]}
+
+    changes = seeded_state.updatable_fields(
+        "app", "tasks", "pr-closer", {**old, "params": params}, live)
+
+    assert changes == {"params": params}
+
+
+@pytest.mark.parametrize("live_params", [
+    {"builtin_tools": ["Read"]},
+    {"builtin_tools": [], "dangerous_skip_permissions": True},
+    {"cli": "codex"},
+])
+def test_a_new_manifest_params_does_not_replace_a_real_operator_override(live_params):
+    old = {"slug": "pr-closer", "name": "PR Closer"}
+    seeded_state.record("app", "tasks", "pr-closer", old)
+    live = {**old, "params": live_params}
+
+    changes = seeded_state.updatable_fields(
+        "app", "tasks", "pr-closer",
+        {**old, "params": {"builtin_tools": ["Read", "Bash"]}}, live)
+
+    assert changes == {}
+
+
 # --- the caller, where the bootstrap deadlock actually lived ------------------
 
 

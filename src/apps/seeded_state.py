@@ -213,6 +213,25 @@ def forget(app_id: str) -> None:
         _write(state)
 
 
+def _is_blank_default(value: Any) -> bool:
+    """Whether ``value`` is what the platform fills in for an untouched field.
+
+    Beyond the scalar empties, a dict whose every value is itself blank counts:
+    the platform normalizes an absent ``params`` to ``{"builtin_tools": []}``
+    on read, which is nonempty to ``== {}`` yet carries no configuration. Read
+    as an operator override it pinned PR Closer's ``params`` stale — the field
+    was skipped and ``record`` then advanced the baseline past it. Any real
+    setting (a nonempty list, ``True``, a string) still reads as an override.
+    A deliberate operator ``{"builtin_tools": []}`` is indistinguishable from
+    the default; that is accepted, the manifest only fills it once.
+    """
+    if value is None or value is False or value in ("", [], {}):
+        return True
+    if isinstance(value, dict):
+        return all(_is_blank_default(v) for v in value.values())
+    return False
+
+
 def updatable_fields(app_id: str, kind: str, key: str,
                      spec: dict[str, Any], live: dict[str, Any]) -> dict[str, Any]:
     """The subset of ``spec`` it is safe to write over ``live``.
@@ -248,9 +267,7 @@ def updatable_fields(app_id: str, kind: str, key: str,
             # once, then ``record`` advances the baseline and it can never be
             # reconciled at all.  A non-empty live value still wins: someone
             # configured the field before the app did, so it is user-owned.
-            live_value = live.get(field)
-            if (live_value is None or live_value == "" or live_value == []
-                    or live_value == {} or live_value is False):
+            if _is_blank_default(live.get(field)):
                 out[field] = new_value
             continue
         if field not in live:
