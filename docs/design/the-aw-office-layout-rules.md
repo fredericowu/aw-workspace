@@ -1,180 +1,297 @@
-# The AW Office: spaces, buildings, floors, objects and placement rules
+# The AW Office: the world as one specification (town, buildings, floors, objects, rules)
 
-Design id: `office-layout-config-v2` (extends and supersedes `office-layout-rules-v1`, PR #84).
+Design id: `office-world-spec-v3` (supersedes `office-layout-config-v2`, PR #85, and `office-layout-rules-v1`, PR #84).
 Card `4345bf3b-9510-8169-bed9-f6a69989f092`.
-Repo: `aw-app-the-aw-office` (read at `origin/master` 44cc9ee, v0.43.0).
-Status: **proposed, awaiting owner approval. Nothing is built and no coder is dispatched.**
+Repo: `aw-app-the-aw-office` (read at `origin/master` 44cc9ee, v0.43.0). Also read: `agents-platform-multitenant` and this repo's `src/apps/` at `origin/master`.
+Status: **the owner's decisions are final (section 0). Design only: nothing is built, no implementation card exists yet, no coder is dispatched.** Section 17 lists the cards for the Product Owner to create.
 
-## 0. What changed since v1
+## 0. Decisions
 
-Frederico, second ask: "let's work on the definition of the floor and the
-building ... I also would like to specify the floor height, the objects through
-configuration. So agents could create spaces and buildings and floors through
-the configuration and mcp."
+Frederico answered the open questions of v2 on 2026-12-12. His words, and what
+each one fixes in this design:
 
-| Area | v1 (PR #84) | v2 (this document) |
+| # | Owner's answer (verbatim) | What it fixes |
 |---|---|---|
-| Hierarchy | building, floor, rules | **space**, building, floor, **object**, rules |
-| Floor | name, kind, theme, colours | adds **height**, **furnishing** and an **objects** list |
-| Unit of versioning | one document per workspace | one document per **space**; a workspace holds several, one is live |
-| Layout on the wire | inside every snapshot | a small signal on the status frame; the structure travels on its own route |
-| MCP | 16 tools, per-entity add/update/move | 26 tools, id-keyed upserts, batch apply, validate, preview |
-| "Dry run" | `office_dry_run` = where would agent X go | every write takes `dry_run`; the placement question is `office_explain_placement` |
-| Code baseline | v0.34.0, no MCP surface | v0.43.0, the `/mcp` route and the reload signal exist and are reused |
+| 1 | "since the Ap-mt is tied to a tenant and would have all the agents and their runs, it won't make sense to run an office per workspace. We can have one workspace building the whole town and it would have the rules, what building is called or agents working there" | **One world per AP-MT tenant.** It lives in the workspace where the Office is installed. Buildings are whatever the world defines; "building = workspace" stops being a fixed model and becomes something a rule can express (section 4) |
+| 2 | "Whole site/town/building, I want the world do be build by specification, we would be able to build same thing we have today but using json file as world_and_rules.json" | **The whole world is one file, `world_and_rules.json`** (section 5). Today's tower ships as that file and is the seed (section 6) |
+| 3 | "Empty, objects and design Needs to be specified" | **A new floor is empty.** No theme draws furniture. Every object and every colour is in the file |
+| 4 | "All, catalogues, free form" | **Named catalogues and free-form shapes**, both (sections 5.5 to 5.7) |
+| 5 | "We can set our default as is today but we will let it be specified by the config/agent/mcp" | **Defaults equal today's values and live in the file**, so config, agents and MCP can change them (section 5.2) |
+| 6 | "Mcp and json and a card to build inside the settings of the app (aw app settings itself for now is good, simple thing)" | **Three editing surfaces:** MCP tools, the JSON file, and a simple card in the app's settings (section 10). No editor inside the 3D scene |
+| 7 | "Yes we can have agents editing live, a copy of each version can be saved and loaded" | **Agents edit the live world. Every change is a saved version** that can be listed, viewed, named and restored (section 7). Drafts are dropped |
+| 8 | "ok" | **Broadcast page:** it keeps drawing the built-in tower for now; a later card sends it the structure with all text removed (section 8, card 8) |
 
-Two statements in v1 were wrong and are corrected here:
+v2 had sixteen questions and the owner answered a merged list of eight. The
+v2 questions he did not answer one by one are settled with the recommendation
+v2 gave. They are listed so nobody takes them for owner decisions:
 
-- v1 said the `/mcp` route would refuse scoped keys. The route that shipped
-  since (`routes.py:256`) admits a scoped key for `tools/call`. Layout tools
-  need a stricter, per-tool gate (section 8.3).
-- v1 named `tests/js/fixtures/golden_legacy.json` as the tower regression gate.
-  That fixture holds character boxes (`tests/js/capture_golden.mjs:1`), not the
-  tower. A tower fixture does not exist yet and is part of card 4 (section 11).
+- Rules accept glob and regex, regex compiled with RE2 (v2 Q7).
+- One art style for the building shell; names, colours, heights and contents
+  differ (v2 Q8).
+- "Agents to agents" means caller to callee, and a rule moves only the callee
+  (v2 Q9).
+- A session walks to another floor when its next run matches a different rule
+  (v2 Q11).
+- No reserved desks in the first version (v2 Q13).
+- Unmatched agents use today's automatic group layout (v2 Q14).
+- Floor capacity is a display number, never a hard limit (v2 Q15).
+- Rules match slugs, not display names (v2 Q16).
 
-Rule matching (section 6) is unchanged from v1 apart from line references.
+## 1. What the decisions changed since v2
 
-## 1. What exists today (read before proposing)
+| Area | v2 (PR #85) | v3 (this document) |
+|---|---|---|
+| Owner of the layout | one workspace | **one AP-MT tenant**; stored in the workspace that hosts the Office |
+| Top level | several "spaces" per workspace, one live | **one world**, one linear version history |
+| Storage key | `(tenant, workspace, space_id)` | `(tenant)` |
+| Drafts | yes, with an activate step | **none**. Edits are live; versions, dry run and restore are the safety net |
+| Numbers on the wire | space revision plus a live generation | **one number**, the world version |
+| Furniture | `preset` floors drawn by code, or `custom` | **always data**. The theme `switch` in `layoutLevel` is deleted once the seed is proven equal |
+| Objects | 15 fixed types, agents cannot define shapes | **catalogues** (built-in `core` plus custom ones in the file) **and inline free-form shapes** |
+| Today's tower | built in code when nothing is stored | **a shipped file**, `world_and_rules.json` |
+| Town | not configurable | in the file: name, backdrop scene, where each building stands, objects on the ground |
+| Defaults | constants in code | a `defaults` block in the file; only safety caps stay in code |
+| Rules | agent, kind, group, workflow, caller | adds **`workspace`** (the run's execution workspace); a rule may place by building only |
+| Editing | MCP only, editor optional | MCP, JSON import and export, **settings card** |
+| Overlap of objects | an error | a warning (free-form pieces legitimately touch) |
+| Wall mounting rule | a special case with its own tolerance | gone; one volume check covers it (section 5.8) |
+
+Two v2 review findings were about races between an edit and an activation, and
+about reading the document and its generation in two steps. Both problems are
+removed by the simpler model: there is no activation, and the document and its
+version are one row (section 7).
+
+Rule matching (section 9) is v2's apart from the two additions above.
+
+## 2. What exists today (read before proposing)
+
+Unchanged facts from v2, still true at v0.43.0:
 
 - **The tower is a constant in the browser.** `frontend/app.js:105-115` is the
-  `LEVELS` table (B1, L, 1-6, RF) with the comment "Every system reads this
-  table". `TOP` and `LOBBY` (`:117`) derive from it. `buildTower()` (`:477`)
-  runs once from `buildWorld()` (`:338`).
-- **Floor height is one number for the whole tower.** `FH = 6.4` (`app.js:97`),
-  used on 24 lines: wall and window heights in `buildTower`, pillars, glass,
-  heat slabs (`:671`), camera. `makeStack(FH, top, band)` (`:124-129`) turns a
-  level index into a height with `(i - 1) * FH` and is tested alone by
-  `tests/test_frontend_stack.py`. Lifts move in level-index units
-  (`LIFT = 2.8`, `app.js:765`, `:799`), not in world units.
-- **The footprint is a constant too.** `BW = 44, BD = 26` (`:97`), the elevator
+  `LEVELS` table (B1, L, 1-6, RF). `TOP` and `LOBBY` (`:117`) derive from it.
+  `buildTower()` (`:477`) runs once from `buildWorld()` (`:338`).
+- **Floor height is one number.** `FH = 6.4` (`app.js:97`), used on 24 lines.
+  `makeStack` (`:124-129`) is tested alone by `tests/test_frontend_stack.py`.
+  Lifts move in level-index units (`app.js:765`, `:799`).
+- **The footprint is a constant.** `BW = 44, BD = 26` (`:97`), the elevator
   core (`CARS_Z`, `CAR_X`, `ELEV_LOBBY_X`, `:99`), the front aisle
-  (`AISLE_Z = 10.6`, `:98`) and the two wings per floor (`ROOMS`, `:102`).
-- **Objects are code, chosen by theme.** `layoutLevel()` (`app.js:556-641`) is a
-  `switch (L.theme)` that draws every desk, sofa, plant, rack, bench and wall
-  screen with literal coordinates through a `Batch` of instanced boxes
-  (`:283-299`). Three helpers already look like object types: `deskUnit`
-  (`:546`), `sofa` (`:554`), `plant` (`:555`). Only two things matter to
-  agents: `rt.desks` (a seat each) and `rt.spots` (standing points). Agents walk
-  in straight lines (`planTo`, `:777`); there is no pathfinding and nothing
-  collides with furniture today.
+  (`AISLE_Z = 10.6`, `:98`), the two wings (`ROOMS`, `:102`).
 - **Placement is decided in the browser, by agent group.** `layoutLive()`
-  (`app.js:1763-1806`) sorts groups by size and fills the 14 rooms of
-  `ROOM_ORDER` (`:1743-1744`, levels `[2,3,4,5,6,7,0]` x 2 wings). Seats come
-  from `roomSlots()` (`:1746`): the room's desks, then a standing grid. The
-  server sends no location: `Reducer.snapshot()` (`reducer.py:673-697`) ships
-  `agents`, `groups`, `occupants`.
-- **The occupant is the session, not the agent** (`reducer.py:13-25`, `_admit`
-  at `:190`). A session sits in its agent's room (`allocSeat`, `app.js:1825`).
-- **Run lineage is already held server side.** `sanitize.run()`
-  (`sanitize.py:139`) keeps `agent`, `kind`, `parent_run_id`, `initiator_kind`.
-  `Reducer._parent()` (`reducer.py:353`) resolves the parent run.
-- **Two durable stores exist, and they are the patterns to copy.**
-  - Looks: `appearance.py:211` `DbStore` over `ctx.db` (capability
-    `db:own-tables`, `aw-app.json:29`), rows keyed `(tenant, workspace, ...)`,
-    a revision row, and one data-modifying CTE per write
-    (`appearance.py:262-269`) because the facade commits each `execute` alone.
-  - Reload: `reload.py:56-88`, one row per `(tenant, workspace)`.
-- **Changes already reach every worker through the status frame.** The hub
-  reads the looks revision and the reload signal once per tick
-  (`hub.py:166-196`) and puts them on `status()` (`hub.py:153-164`), sent on
-  both SSE and poll. The worker that took the call pushes at once
-  (`hub.set_reload`, `hub.py:191`). Looks do **not** ride in the snapshot: "the
-  hub only carries the building's revision on the status" (`hub.py:77-80`), and
-  the tab fetches the looks when the number changes (`app.js:2085`).
-- **An MCP surface exists with one tool.** `mcp/handler.py:14` serves
-  `office_reload_clients`; `mcp/self_register.py:22` writes the `mcp.json` the
-  gateway scans; `routes.py:246-269` is the route. The tool resolves its tenant
-  as `hub.tenant`, else the tenant of the stored credential
-  (`routes.py:228-235`).
-- **`hub.tenant` can be stale.** It is set by `poll_once` (`hub.py:278`) and the
-  poller stops 60 s after the last viewer leaves. A credential swapped to
-  another tenant while nobody watches leaves the old tenant in `hub.tenant`
-  until the next poll. Harmless for a reload nonce; not acceptable for a layout
-  write (section 9).
-- **A catalogue shared by server and browser already exists.**
-  `frontend/characters.json` is read by the Python validator
-  (`appearance.py:25`) and by `frontend/characters.js:15`.
-- **The broadcast page is a closed surface.** `broadcast.py:142-146` serves an
-  explicit file list, and `/state` carries small integers only
-  (`broadcast.py:1-13`). The streamer reads it with a scoped key.
-- **One human setting exists.** `config_schema.tower_name` (`aw-app.json:86`),
-  read lazily from `ctx.config` (`plugin.py:9`).
-- **Core db facade** (`src/apps/db_tables.py:60-82`): `create` is
-  `CREATE TABLE IF NOT EXISTS`, each `execute` commits on its own,
-  `execute_multi` allows one statement over several own tables, and
-  `session` (`:107`) hands back a real session for a multi-statement
-  transaction.
-- **Prior decision that overlaps.** The approved Office v2 design (card
-  `42f5bf3b-9510-8124-90c6-f69372786310`) defines Town = tenant and
-  **building = workspace**. Its Phase 4 (card
-  `42f5bf3b-9510-810f-98ff-d2c4065e5fb3`) is still Backlog. See question 1.
+  (`app.js:1763-1806`). The server sends no location (`reducer.py:673-697`).
+- **The occupant is the session** (`reducer.py:13-25`, `_admit` at `:190`).
+- **Two durable stores are the patterns to copy:** looks
+  (`appearance.py:211`, rows keyed `(tenant, workspace, ...)`) and the reload
+  signal (`reload.py:56-88`).
+- **Changes reach every worker through the status frame** (`hub.py:153-196`).
+  Looks do not ride in the snapshot; the tab fetches them when a number on the
+  status frame changes (`app.js:2085`).
+- **An MCP surface exists with one tool** (`mcp/handler.py:14`,
+  `mcp/self_register.py:22`, `routes.py:246-269`).
+- **`hub.tenant` can be stale** after the poller stops (`hub.py:278`).
+- **The broadcast page is a closed surface** (`broadcast.py:142-146`,
+  `broadcast.py:1-13`).
+- **Core db facade:** each `execute` commits alone; `session` gives a real
+  transaction (`src/apps/db_tables.py:60-107`).
 
-## 2. Decision
+New facts read for v3:
 
-1. **Four levels of configuration: space, building, floor, object.** A space is
-   the site a workspace owns: its buildings, their floors, the objects on each
-   floor, the ordered rule list and the fallback.
-2. **A space is one versioned JSON document** in the workspace Postgres. A
-   workspace can hold several spaces. Exactly one is **live**; the others are
-   drafts an agent can build, validate and preview without touching what people
-   are watching, then activate in one step.
-3. **Floor height is a per-floor number** with a space-level default. The
-   stack is the running sum of the heights.
-4. **Objects are instances of a built-in catalogue of types**, placed with
-   position, rotation, size and typed properties. The catalogue is one JSON
-   file shared by the Python validator and the browser renderer. Agents place
-   objects; they do not define new geometry.
-5. **A floor is either `preset` or `custom`.** `preset` keeps today's furniture
-   for its theme, drawn by today's code, and accepts extra objects. `custom`
-   draws only the listed objects.
-6. **With nothing stored the Office is exactly today's Office.** The default
-   space is built in code: today's tower, all floors `preset`, height 6.4, no
-   rules, fallback `auto`. Upgrade writes nothing.
-7. **Placement is resolved on the server, per session, first match wins**
-   (unchanged from v1). Rules choose the building and the floor. The seat on
-   that floor follows from the floor's objects, in document order.
-8. **MCP is the write path**, on the route that already exists, with id-keyed
-   upserts (a retry is harmless), compare-and-swap on a revision, `dry_run` on
-   every write, a whole-document put for "through configuration", and
-   validate and preview tools.
-9. **Live clients learn of a change from the status frame** and fetch the
-   structure from its own route, the same way looks work. No page reload.
-10. **Patterns are glob or regex compiled with RE2** (unchanged from v1).
+- **The Office already receives the whole tenant.** The hub calls
+  `GET /api/runs` with the workspace's identity JWT and sends no workspace
+  selector (`ap_client.py:1-13`). AP-MT resolves the tenant from the token and
+  `list_runs` has no workspace filter (`agents-platform-multitenant`
+  `backend/app/api/runs.py:93-125`). So one Office in one workspace already
+  shows the agents and runs of every workspace of its tenant, in one tower.
+- **Each run knows where it executed, and the Office throws that away.**
+  `Run.workspace` is the execution workspace, inherited by child runs
+  (`backend/app/models.py:741`), and it is on the run payload
+  (`backend/app/schemas.py:431`) and on the tenant event stream
+  (`backend/app/core/tenant_events.py:88`, `:123`). `sanitize.run()`
+  (`sanitize.py:139-159`) does not keep it. Only pending questions keep a
+  workspace (`sanitize.py:192`).
+- **Agents carry a default workspace** (`backend/app/models.py:307`), not kept
+  by `sanitize.agent()` either.
+- **Today's furniture is already a list of boxes.** `layoutLevel()`
+  (`app.js:556-641`) draws every desk, sofa, rack, shelf, screen, the bar and
+  the pool with `Batch.add(w, h, d, material, x, y, z, ry, rx, rz)`
+  (`app.js:285`). `deskUnit` is 7 boxes (`:546`), `sofa` 4 (`:554`), `plant` 3
+  (`:555`). Three kinds of material appear: a plain colour, a colour with
+  emissive glow or transparency (lab vials at `:595`, the aquarium at `:615`),
+  and two animated ones (`rt.scrMat` for desk screens, `W.poolMat` for water
+  at `:629`). This is what makes "the same tower from a file" possible.
+- **Plain boxes cost one draw call in total.** `Batch` puts every plain-colour
+  box into one instanced mesh with a colour per instance; each special
+  material gets its own mesh (`app.js:281-299`). `matCache` (`:272`) never
+  shrinks.
+- **The rooftop lounge is positions in code**, not furniture:
+  `LOUNGE_BLOCKS` (`app.js:168`) holds 22 huddle centres with up to 4 seats
+  each, which is where `IDLE_CAP = 88` comes from (`reducer.py:46`).
+- **Some scenery is not a box list:** the vault LEDs are an animated instanced
+  mesh wired to rack positions (`app.js:660-662`), the DJ booth is drawn by
+  its own code, and the sky, ground, sea, street traffic and city backdrop are
+  built by `buildSkyDeco` (`:358`), `buildGround` (`:390`) and `buildCity`
+  (`:456`, cars at `:474`).
+- **The demo cast owns desks by level index** (`CAST`, `app.js:139`; the
+  `near()` skip in `layoutLevel`, `:559-560`).
+- **An app can put a panel in the settings page.** `contributes.settings_panels`
+  (`src/apps/manifest.py:143`, collected at `src/apps/runtime.py:955`) takes
+  either a schema panel (`repos/aw-app-aws/aw-app.json:39`) or a window
+  (`repos/aw-app-agents-platform-runners/aw-app.json:83`). The Office's own
+  window is an iframe onto its route (`windows/main.json`).
+- **Prior decision that this one overtakes.** Office v2 (card
+  `42f5bf3b-9510-8124-90c6-f69372786310`) defined Town = tenant and
+  building = workspace, with a per-viewer filter in Phase 4 (card
+  `42f5bf3b-9510-810f-98ff-d2c4065e5fb3`, Backlog). See section 4.4.
+
+## 3. Decision
+
+1. **One world per AP-MT tenant**, stored in the Postgres of the workspace
+   that hosts the Office, keyed by tenant alone.
+2. **The world is one JSON document, `world_and_rules.json`:** town, defaults,
+   catalogues, buildings, floors, objects, rules and fallback. It is the
+   stored form, the wire form, the import and export form and the seed form.
+3. **Today's tower is that file.** It ships in the app as the seed. With
+   nothing stored, the Office reads the seed and looks exactly like today.
+4. **A floor is exactly its object list.** New floors are empty. There are no
+   themes and no code-drawn presets.
+5. **Objects come from named catalogues or are inline free-form shapes.** A
+   shape is a short list of primitives. The built-in `core` catalogue holds
+   today's furniture; a world can define its own catalogues in the file.
+6. **Defaults are data, caps are code.** Everything with a sensible default
+   (floor height, footprint, colours, spacing) is in the file's `defaults`
+   block with today's value. The limits that protect every viewer's browser
+   are constants in code and are not overridable.
+7. **Agents edit the live world.** Every accepted change is a new version.
+   Versions can be listed, viewed, named and restored. There are no drafts.
+8. **Three editing surfaces:** MCP tools, the whole file (get, put, download,
+   upload), and a simple card in the app's settings.
+9. **Placement is resolved on the server, per session, first match wins.**
+   Rules gain a `workspace` matcher so the tenant's workspaces can be mapped to
+   buildings or floors.
+10. **Live clients learn of a change from the status frame** and fetch the
+    structure from its own route. No page reload.
 
 What would change the decision: see "Rejected" for each runner-up.
 
-## 3. The configuration schema
+## 4. One world per tenant
 
-One document per space. JSON is the stored and wire form. YAML is accepted by
-nothing in v1 (see "Rejected").
+### 4.1 Where the world lives
+
+The Office is an in-process app of one workspace, and that workspace's
+Postgres is the only durable store it has. The world is stored there, in rows
+keyed by the tenant of the Agents Platform credential. That workspace is the
+town's host: "one workspace building the whole town".
+
+- The world is the same for every member who opens that Office.
+- Looks (`appearance.py`) and the reload signal (`reload.py`) keep their
+  `(tenant, workspace)` keys. They are not part of this change.
+- `tower_name` (`aw-app.json:86`) keeps working: it names the first building
+  when that building's `name` is null.
+
+### 4.2 How agents from all workspaces arrive
+
+They already do (section 2): the run list is tenant wide. Two small changes
+make the workspace usable:
+
+- `sanitize.run()` keeps `workspace`, cleaned with `ident()` like every other
+  slug. It stays inside the hub, like `session_id`; it is never put on the
+  wire to a browser.
+- Rules gain the matcher `workspace` (section 9), tested against the deciding
+  run's execution workspace. A run with no workspace never matches such a rule.
+
+That is enough to write "which agents work where" for a whole tenant:
+
+```json
+{"id": "mac-mini", "match": {"workspace": {"glob": "fredericowu"}},
+ "place": {"building": "annex"}}
+```
+
+puts everything that executes on workspace `fredericowu` in the building
+`annex`. The old "building = workspace" model is now one rule per workspace,
+written by whoever builds the town, instead of a fixed law.
+
+### 4.3 The Office installed in a second workspace of the same tenant
+
+It has its own Postgres, so it holds **its own copy** of the world, starting
+from the seed. Nothing synchronises the two. The supported setup is one host
+workspace per tenant. Moving or copying a world is download there, upload
+here. This is a named cost (section 15), and the runner-up design that removes
+it is in section 13.
+
+### 4.4 What this does to the approved Town plan (for the Product Owner)
+
+Office v2 Phase 4 promised that a viewer who is a member of one workspace sees
+"only that building, with zero other workspace names, counts, metadata or
+activity". That promise was written for "building = workspace". It does not
+survive answer 1 as written:
+
+- Buildings no longer map to workspaces unless a rule says so.
+- The viewers of a town are the members of the host workspace (the looks read
+  gate, `routes.py:278-293`). Today they already see sanitized activity from
+  the whole tenant, because the hub has never filtered by workspace.
+- This design adds **no per-viewer filter**. A member of the host workspace
+  sees the whole town.
+
+Whether a per-viewer filter is still wanted, and what Phase 4 becomes, is a
+product decision. It is flagged here for the Product Owner and is not absorbed
+into this design. If it is wanted, the hook exists: the hub will hold each
+run's workspace (4.2) and the viewer check already knows the viewer's
+memberships (`viewer.py:100-103`).
+
+The hard rule is unchanged and is restated in section 11: nothing crosses a
+tenant.
+
+## 5. The specification: `world_and_rules.json`
+
+One document. JSON only. Unknown keys are refused everywhere.
 
 ```json
 {
-  "v": 2,
-  "id": "main",
-  "name": null,
-  "defaults": {"floor_height": 6.4},
+  "v": 3,
+  "town": {"name": null, "scene": "sunset-coast", "objects": []},
+  "defaults": {
+    "floor_height": 6.4,
+    "footprint": {"w": 44, "d": 26},
+    "wall": "#fbe8d0", "floor": "#f6dcc4",
+    "building_gap": 30
+  },
+  "catalogues": {
+    "studio": {
+      "types": {
+        "standing-desk": {
+          "gives": "seat",
+          "params": {"top": "#efe0cc"},
+          "parts": [
+            {"p": "box", "at": [0, 0, 1.15], "size": [2.2, 1.25, 0.85], "color": "#9b8aa8"},
+            {"p": "box", "at": [0, 1.25, 1.15], "size": [2.5, 0.14, 1.15], "color": "$top"},
+            {"p": "box", "at": [0, 1.4, 1.45], "size": [0.85, 0.55, 0.07], "color": "#16122a", "fx": "screen"}
+          ]
+        }
+      },
+      "templates": {}
+    }
+  },
   "buildings": [
-    {"id": "main", "name": null, "style": "sunset",
+    {"id": "main", "name": null,
      "floors": [
-       {"id": "b1", "code": "B1", "name": "Garage & Server Vault", "kind": "basement", "theme": "vault"},
-       {"id": "l",  "code": "L",  "name": "Lobby", "kind": "lobby", "theme": "lobby", "height": 8.0},
-       {"id": "2",  "code": "2",  "name": "Dev Floor", "kind": "office", "theme": "dev",
+       {"id": "b1", "code": "B1", "name": "Garage & Server Vault", "kind": "basement",
+        "wall": "#4a4366", "floor": "#3a3352", "objects": []},
+       {"id": "l", "code": "L", "name": "Lobby", "kind": "lobby", "height": 8.0, "objects": []},
+       {"id": "3", "code": "3", "name": "War Room", "kind": "office", "height": 9.6,
+        "wall": "#c9e7f2", "floor": "#b2d7e6",
         "objects": [
-          {"id": "couch", "type": "sofa", "x": 18, "z": 7.5, "rot": 180, "props": {"color": "#2ec4b6"}}
+          {"id": "d1", "type": "core/desk", "x": -8, "z": -2, "props": {"top": "#c9e7f2"}},
+          {"id": "d2", "type": "studio/standing-desk", "x": -4, "z": -2},
+          {"id": "huddle", "type": "core/spot", "x": 12, "z": 3},
+          {"id": "lamp", "x": 12, "z": -6, "shape": [
+            {"p": "cylinder", "at": [0, 0, 0], "size": [0.3, 3.2, 0.3], "color": "#dddddd"},
+            {"p": "sphere", "at": [0, 3.2, 0], "size": [1, 1, 1], "color": "#ffd166", "glow": 0.6}
+          ]},
+          {"id": "title", "x": 12, "z": -12.3, "y": 6.2, "shape": [
+            {"p": "text", "at": [0, 0, 0], "size": [8, 1.4], "text": "WAR ROOM", "color": "#ff4fa3"}
+          ]}
         ]},
-       {"id": "3",  "code": "3",  "name": "War Room", "kind": "office", "theme": "ops",
-        "height": 9.6, "furnishing": "custom", "wall": "#c9e7f2", "floor": "#b2d7e6",
-        "objects": [
-          {"id": "d1", "type": "desk", "x": -8, "z": -2, "props": {"top": "#c9e7f2"}},
-          {"id": "d2", "type": "desk", "x": -4, "z": -2},
-          {"id": "d3", "type": "desk", "x": 0,  "z": -2},
-          {"id": "wall", "type": "wall_screen", "x": 4, "z": -12.3, "y": 0.8, "size": {"w": 22, "h": 5}},
-          {"id": "rug", "type": "rug", "x": 12, "z": 3, "size": {"w": 8, "d": 6}, "props": {"color": "#ff9fd0"}},
-          {"id": "huddle", "type": "spot", "x": 12, "z": 3},
-          {"id": "title", "type": "sign", "x": 12, "z": -12.3, "y": 6.2, "size": {"w": 8, "h": 1.4},
-           "props": {"text": "WAR ROOM", "color": "#ff4fa3"}}
-        ]},
-       {"id": "rf", "code": "RF", "name": "Rooftop Lounge", "kind": "roof", "theme": "roof"}
+       {"id": "rf", "code": "RF", "name": "Rooftop Lounge", "kind": "roof",
+        "objects": [{"id": "h1", "type": "core/huddle", "x": -12.5, "z": 3.4}]}
      ]}
   ],
   "rules": [
@@ -186,314 +303,363 @@ nothing in v1 (see "Rejected").
 }
 ```
 
-This example passes the validator and is its positive fixture.
+This example passes the validator and is one of its positive fixtures. The
+other one is the seed (section 6).
 
-### 3.1 Space
-
-| Field | Type | Default | Notes |
-|---|---|---|---|
-| `v` | int | 2 | document shape version; written by the server |
-| `id` | slug | required | `^[a-z0-9][a-z0-9-]{0,31}$`, unique per workspace, immutable |
-| `name` | text or null | null | 1 to 40 characters, the `tower.py` rule. Null on the default space keeps today's naming |
-| `defaults.floor_height` | number | 6.4 | used by floors that set no `height` |
-| `buildings` | array | required | 1 to 8, order is left to right on the street |
-| `rules` | array | `[]` | section 6, order is evaluation order, up to 200 |
-| `fallback` | object | `{"mode": "auto"}` | section 6 |
-
-Built in, not configurable in v2: the ground, street, sea, sky and city
-backdrop (`buildGround` `app.js:390`, `buildCity` `:456`), and where a building
-stands (array order decides, with fixed spacing).
-
-### 3.2 Building
+### 5.1 Town
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `id` | slug | required | unique in the space, immutable |
-| `name` | text or null | null | sign band text. Null on the first building keeps the `tower_name` setting |
-| `style` | enum | `sunset` | the one art style that exists; see question 8 |
+| `name` | text or null | null | 1 to 40 characters, the `tower.py` rule |
+| `scene` | enum | `sunset-coast` | the backdrop: sky, ground, sea, street with traffic, distant city. `sunset-coast` is today's (`buildSkyDeco`, `buildGround`, `buildCity`). `plain` is flat ground and sky only. A scene is code; the file picks one |
+| `objects` | array | `[]` | objects standing on the ground between buildings, in town coordinates. Same object shape as on a floor. Decor only: no seats. Opened in card 7 |
+
+### 5.2 Defaults
+
+Everything a floor or building may leave out. The seed sets today's values.
+
+| Field | Seed value | Used by |
+|---|---|---|
+| `floor_height` | 6.4 | a floor with no `height` |
+| `footprint` | 44 x 26 | a building with no `footprint` |
+| `wall`, `floor` | lobby colours | a floor with no colours |
+| `building_gap` | 30 | spacing for a building with no `at` |
+
+Changing a default is an ordinary edit of the file (`office_update_world`, a
+put, or the settings card). It changes every floor or building that relies on
+it, at once.
+
+### 5.3 Building
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `id` | slug | required | `^[a-z0-9][a-z0-9-]{0,31}$`, unique, immutable |
+| `name` | text or null | null | sign band text. Null on the first building keeps `tower_name` |
+| `at` | `{x, z}` | by order | where the building stands in the town. Without it, buildings line up along the street in array order, `building_gap` apart. Opened in card 7 |
+| `footprint` | `{w, d}` | `defaults.footprint` | 30 to 80 wide, 20 to 40 deep. The elevator core, the front aisle and the interior are measured from the edges (5.8). Opened in card 7; until then only the default is accepted |
 | `floors` | array | required | bottom to top |
 
-The **first building is the default building**: fallback `auto` lays groups out
-there and the DJ stays on its roof. Built in: the 44 x 26 footprint, the
-elevator core, the front aisle, the two wings, the sign band under the roof.
+The **first building is the default building**: fallback `auto` lays groups
+out there. The shell is drawn by code from these fields: slabs, walls,
+windows, side glass, the elevator core with its doors and its rooftop housing,
+the sign band under the roof. The shell is the one art style (decision list,
+v2 Q8).
 
-Floor structure per building (same as v1): exactly one `lobby`, exactly one
-`roof` and it is last, at most one `basement` and it is first, 1 to 12 `office`
-floors.
+Floor structure per building, unchanged: exactly one `lobby`, exactly one
+`roof` and it is last, at most one `basement` and it is first, 1 to 12
+`office` floors.
 
-### 3.3 Floor
+### 5.4 Floor
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
 | `id` | slug | required | unique in the building, immutable; rules point at it |
-| `code` | text | required | 1 to 3 characters, shown on the slab and the floor panel |
+| `code` | text | required | 1 to 3 characters |
 | `name` | text | required | 1 to 40 characters |
-| `kind` | enum | required | `basement`, `lobby`, `office`, `roof`. Structural, see above |
-| `theme` | enum | by kind | `vault`, `lobby`, `studio`, `dev`, `lab`, `library`, `ops`, `exec`, `roof` (the cases of `layoutLevel`, `app.js:564-640`). Sets default colours and the preset furniture |
-| `height` | number | `defaults.floor_height` | **4.8 to 12.8**, one decimal. Not allowed on a `roof` (it has no ceiling) |
-| `wall`, `floor` | `#rrggbb` | theme colours | overrides |
-| `furnishing` | enum | `preset` | `preset` or `custom` |
-| `objects` | array | `[]` | up to 200 per floor, 2,000 per space |
-| `capacity` | int or null | null | display hint. Null shows the number of desks |
+| `kind` | enum | required | `basement`, `lobby`, `office`, `roof`. Structural only |
+| `height` | number | `defaults.floor_height` | one decimal. Not allowed on a `roof` |
+| `wall`, `floor` | `#rrggbb` | `defaults` | |
+| `objects` | array | `[]` | **empty unless listed** |
+| `capacity` | int or null | null | display hint. Null shows the number of seats |
 
-**Height.** The minimum is the elevator door (3.8 plus its lintel,
-`app.js:518-519`) and the 0.8 wall strip above it. The maximum is twice today's
-value. The sum of a building's floor heights is capped at 120 (today's tower is
-57.6 plus the sign band), which keeps the whole building inside the camera's
-range (`R_MAX = 340`, `app.js:100`). `kind: roof` and `kind: lobby` must use
-the `roof` and `lobby` themes, because the idle lounge (`app.js:165-203`), the
-DJ booth and arrivals depend on their fixed geometry.
+`theme` and `furnishing` from v2 are gone. A floor created with no objects is
+an empty room with its shell, and agents sent there stand on a grid. To start
+from something, an agent passes `template` to `office_upsert_floor`
+(section 10.2): the template's objects are **copied into the floor at write
+time**, so the stored file is still fully explicit.
 
-**Furnishing.**
+### 5.5 Object
 
-- `preset`: the furniture today's code draws for the theme, untouched. Any
-  `objects` listed are added on top.
-- `custom`: nothing is drawn except the shell (slab, walls, windows, elevator
-  doors) and the listed objects. `custom` is refused on `roof` and `lobby`.
-
-### 3.4 Object
+An object is either an instance of a catalogue type, or an inline shape.
+Exactly one of `type` and `shape` is present.
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `id` | slug | required | unique on the floor, `^[a-z0-9][a-z0-9_-]{0,31}$` |
-| `type` | enum | required | an id from the catalogue |
-| `x`, `z` | number | required | floor-local, origin at the floor centre, one decimal. `+x` is east, `+z` is the open front the camera looks into |
-| `y` | number | 0 | height of the object's base above the slab (for things on a wall) |
-| `rot` | enum | 0 | 0, 90, 180 or 270 degrees around the vertical axis |
-| `size` | object | type default | `w`, `d`, `h`; only the dimensions the type marks resizable, inside that type's min and max |
-| `props` | object | type defaults | validated against the type's property schema; an unknown key is an error |
+| `id` | slug | required | unique on the floor |
+| `type` | `"<catalogue>/<type>"` | | for example `core/desk`, `studio/standing-desk` |
+| `shape` | array of parts | | 1 to 64 primitives (5.7). An inline shape is decor: it gives no seat |
+| `x`, `z` | number | required | floor-local, origin at the floor centre, one decimal. `+x` is east, `+z` is the open front |
+| `y` | number | 0 | height of the object's base above the slab |
+| `rot` | integer | 0 | degrees around the vertical axis, 0 to 359 |
+| `scale` | number | 1 | uniform, 0.25 to 4 |
+| `props` | object | type defaults | values for the type's `params`. An unknown key is an error. Not allowed with `shape` |
 
-Units are the scene's own: a desk is 2.5 wide, a floor is 44 x 26 and 6.4 tall
-by default.
+### 5.6 Catalogues
 
-**The catalogue** is `frontend/object_types.json`, read by the Python validator
-and the browser renderer, the same arrangement as `characters.json`. Each type
-declares: default size, which dimensions resize and their bounds, the property
-schema, whether it gives a **seat** or a **standing spot**, whether it may
-overlap other objects, and whether it hangs on a wall. v2 ships these types,
-each one a piece `layoutLevel` already draws:
+A catalogue is a named set of **types** and **templates**.
 
-| Type | Gives | Resizable | Properties | Today's source |
-|---|---|---|---|---|
-| `desk` | 1 seat | no | `top` colour | `deskUnit`, `app.js:546` |
-| `spot` | 1 standing point, invisible | no | none | `rt.spots`, `:561` |
-| `sofa` | decor | no | `color` | `:554` |
-| `plant` | decor | scale 0.5 to 2 | none | `:555` |
-| `table` | decor | w, d | `color` | exec table, `:617` |
-| `counter` | decor | w | `color` | lobby desk, `:573` |
-| `server_rack` | decor | h | none | vault, `:565` |
-| `bookshelf` | decor | no | none | library, `:602` |
-| `lab_bench` | decor | no | none | lab, `:593-596` |
-| `easel` | decor | no | `color` | studio, `:581` |
-| `wall_screen` | decor, wall | w, h | `style`: `bars` or `wave` | ops and lab walls, `:597`, `:609` |
-| `partition` | decor | w, h | `color`, `glass` | new |
-| `rug` | decor, may overlap | w, d | `color` | new |
-| `box` | decor | w, d, h | `color`, `glow` 0 to 1 | the primitive, `Batch.add` |
-| `sign` | decor, wall | w, h | `text` (1 to 40 characters, the `tower.py` rule), `color` | `neonTex`, `:302` |
+- **`core`** ships with the app as `frontend/catalogues/core.json`. It is
+  read-only and is not copied into the world file. It holds today's furniture
+  as types, and one template per floor of today's tower.
+- **Custom catalogues** are defined inside the world file under `catalogues`,
+  up to 16, by name (the slug pattern; `core` is reserved). They are edited
+  like everything else and are versioned with the world.
 
-A wall type hangs on the back wall, at `z = -12.3` (rule 5 of 3.5). The
-origin of a `desk` is its seat, as in `deskUnit`. The sizes in the
-catalogue file are the authority; a Coder derives them from the drawing code.
+A **type** is:
 
-Built in and not placeable in v2: the pool, the bar, the DJ booth, the garage
-cars, the vault LEDs, the elevators, and everything a `preset` draws.
+| Field | Notes |
+|---|---|
+| `parts` | 1 to 64 primitives (5.7), in the object's own coordinates |
+| `gives` | `seat` (one working seat at the object's origin, facing `+z`), `idle` (idle seats, with `seats`: 1 to 4 on a ring), `spot` (one standing point), or absent (decor) |
+| `params` | named colours with defaults. A part's `color` may be `"$name"`. Colours only; no numbers, no expressions |
+| `fixture` | `core` only. The type is drawn by code instead of `parts`, because it is animated or wired to other things |
 
-### 3.5 Validation
+A type's parts are primitives only. A type cannot contain another type, so
+nothing nests and nothing can expand without bound.
 
-Strict on write: the whole document must hold. Tolerant on read: an unreadable
-stored document falls back to the default space, logs once and reports
-`layout: "invalid"` on `api/status` (the `appearance.py` discipline).
+`core` types, each one a piece today's code draws:
 
-Errors (the write is refused, every error carries a JSON path such as
-`buildings[0].floors[3].objects[1].x`):
+| Type | Gives | Today's source |
+|---|---|---|
+| `core/desk` | seat | `deskUnit`, `app.js:546` |
+| `core/spot` | spot, invisible | `rt.spots`, `:561` |
+| `core/huddle` | idle, 4 seats, invisible | one entry of `LOUNGE_BLOCKS`, `:168` |
+| `core/sofa`, `core/plant` | decor | `:554`, `:555` |
+| `core/counter`, `core/table`, `core/bookshelf`, `core/lab_bench`, `core/easel`, `core/wall_screen`, `core/lounger`, `core/umbrella`, `core/palm`, `core/bar`, `core/pool` | decor | the cases of `layoutLevel`, `:564-640` |
+| `core/server_rack` | decor, fixture | racks plus their LEDs, `:565`, `:660-662` |
+| `core/dj_booth` | decor, fixture | the rooftop booth. Roof only, at most one per world |
 
-1. Shape: unknown keys, wrong types, ids not matching their pattern, duplicate
-   ids in their scope, names breaking the 1 to 40 character rule.
-2. Limits: 8 spaces per workspace, 8 buildings, 15 floors per building, 200
-   objects per floor, 2,000 per space, 200 rules, 256 KB per document.
-3. Structure: the floor kinds rule of 3.2; theme and kind agree; `height`
-   inside 4.8 to 12.8 and absent on a roof; a building's heights sum to 120 or
-   less.
-4. Object: unknown type; a property not in the type's schema or out of range;
-   `size` on a dimension the type does not resize, or outside its bounds.
-5. Object bounds, for every type that is not a wall type: the rotated
-   footprint lies inside the interior (`|x| <= 21`, `|z| <= 12`); `y >= 0`
-   and `y + h <= height - 0.8`.
-   A wall type (`wall_screen`, `sign`) is exempt from the `z` limit and
-   follows the mounting rule instead. v2 has one mounting plane, the back
-   wall, where today's code hangs its screens (`z = -12.3` at `app.js:597`
-   and `:609`; the slab's half depth is 13, `app.js:97`). The object's `z`
-   must be `-12.3` within `0.05` either way, `rot` must be 0, its width must
-   stay inside `|x| <= 21` and east of the elevator core
-   (`x - w/2 >= -15.5`), and the `y` rule above still applies. Anything else
-   is an error at the object's `z` or `rot` path. Other walls are not
-   mountable in v2.
-6. Keep-out zones: nothing in the elevator core and its lobby (`x < -15.5`,
-   the `ROOMS` west edge at `app.js:102`) and nothing in the front aisle
-   (`z > 9.4`), because every route crosses them (`planTo`, `app.js:777`).
-   A `spot` may stand in the aisle, as today's do.
-7. Overlap: two objects on a floor may not intersect in all three axes, unless
-   one of them is a type that may overlap (`rug`, `spot`).
-8. Rules: every `place` names an existing building and an `office` or
-   `basement` floor; every pattern compiles (section 6).
-9. Deleting or re-kinding a floor or building a rule targets is refused, and
-   the answer lists the rule ids.
+The catalogue file is the authority on sizes; a Coder derives them from the
+drawing code. The list above is the minimum; the seed proof (section 6) decides
+whether more are needed.
 
-Warnings (the write succeeds, the warnings come back):
+A **template** is a named list of objects (up to 400) that reference types.
+It exists to be copied into a floor. Templates do not reference templates.
 
-- An `office` floor that is `custom` and has no `desk`: agents there stand.
+### 5.7 Free-form shapes: the primitive set
+
+A part is one primitive:
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `p` | enum | required | `box`, `cylinder`, `sphere`, `cone`, `wedge`, `text` |
+| `at` | `[x, y, z]` | required | centre of the base, in the object's coordinates |
+| `size` | `[w, h, d]` | required | each 0.02 to 60. `text` takes `[w, h]` |
+| `rot` | `[rx, ry, rz]` | `[0, 0, 0]` | degrees |
+| `color` | `#rrggbb` or `$param` | required | |
+| `glow` | number | 0 | 0 to 1, emissive strength |
+| `opacity` | number | 1 | 0.2 to 1 |
+| `fx` | enum or null | null | `screen` (the animated desk screen) or `water` (the pool surface). Named effects only |
+| `text` | text | | `text` parts only: 1 to 40 characters, the `tower.py` rule |
+
+Why this set: every line of today's furniture is a scaled, rotated box with
+one of three kinds of material (section 2), so `box` with `rot`, `glow`,
+`opacity` and `fx` already reproduces the tower. The other four solids are
+unit shapes scaled per instance, so each costs one extra instanced mesh, not
+one per object. `text` is the existing neon sign technique (`neonTex`,
+`app.js:302`).
+
+What a shape can **not** contain, by construction: a URL, an image, a texture,
+a mesh file, a script, an expression, a loop, an animation other than the two
+named effects, or a reference to another object. A shape is numbers, colours
+and short text.
+
+### 5.8 Limits, validation and rendering cost
+
+**Caps in code** (not in the file; the same for every tenant; returned by
+`office_get_limits`):
+
+| Cap | Value | Why |
+|---|---|---|
+| Document size | 1 MB | one row, one fetch |
+| Buildings | 8 | frame rate |
+| Floors per building | 15 | 1 lobby, 1 roof, 1 basement, 12 office |
+| Floor height | 4.8 to 19.2 | the minimum is the elevator door plus its lintel (`app.js:518-519`); the maximum is three of today's floors |
+| Sum of a building's heights | 160 | the camera's range (`R_MAX = 340`, `app.js:100`), which card 4 turns into a value computed from the tallest building |
+| Objects | 400 per floor, 6,000 per world | |
+| Parts | 64 per type or inline shape | |
+| **Primitive instances** | 30,000 per world, after expanding every object | the real rendering budget |
+| **Special materials** | 64 per world | each distinct combination of colour with `glow`, `opacity` or `fx` is its own mesh and draw call. Plain colours are free: they share one mesh per primitive kind |
+| `text` parts | 200 per world | each is a canvas texture |
+| Custom catalogues | 16, 200 types each, 50 templates each | |
+| Rules | 200 | |
+
+The numbers are proposals sized from today's tower, which is on the order of
+1,500 furniture boxes. Card 4 measures frame rate at the caps on the
+low-quality path and may lower them before they become promises.
+
+Every write computes the **cost** of the resulting world (instances, special
+materials, text parts, bytes) and returns it next to the caps. A write that
+would pass a cap is refused with code `limit` and the path of the object that
+crossed it.
+
+**Validation.** Strict on write: the whole document must hold. Tolerant on
+read: an unreadable stored document falls back to the seed, logs once and
+reports `world: "invalid"` on `api/status` (the `appearance.py` discipline).
+Errors carry a JSON path such as `buildings[0].floors[3].objects[1].x`.
+
+Errors:
+
+1. Shape of the document: unknown keys, wrong types, bad ids, duplicate ids in
+   their scope, names breaking the 1 to 40 character rule.
+2. Caps: the table above.
+3. Structure: the floor kinds rule of 5.3; `height` in range and absent on a
+   roof; the sum of heights.
+4. References: an unknown catalogue or type; a `props` key the type does not
+   declare; a `$param` the type does not declare; a `template` that does not
+   exist; `core/dj_booth` off a roof or twice.
+5. **Volume.** The object's bounding box (its parts, scaled, rotated and
+   placed) must lie inside the room: `|x| <= w/2 - 0.5`, `z` from the inner
+   face of the back wall to the front edge, base at or above the slab, top at
+   least 0.8 under the ceiling. This single check replaces v2's wall mounting
+   rule: today's wall screens (`z = -12.3`, 0.2 deep, `app.js:597`, `:609`)
+   must pass it, which is a test.
+6. **Keep-out zones.** Nothing solid in the elevator core and its lobby (the
+   west 6.5 units of the floor; `x < -15.5` on today's footprint, `app.js:102`)
+   or in the front aisle (the front 3.6 units; `z > 9.4` today), because every
+   route crosses them (`planTo`, `app.js:777`). `core/spot` and `core/huddle`
+   may stand in the aisle, as today's spots do.
+7. Rules: every `place` names an existing building, and when it names a floor,
+   an `office` or `basement` floor of that building; every pattern compiles.
+8. Deleting or re-kinding something a rule targets, or deleting a catalogue
+   type or template that objects use, is refused and the answer lists the
+   users.
+
+Warnings (the write succeeds):
+
+- Two objects overlap. Free-form pieces touch on purpose (a lamp on a table),
+  and nothing collides with furniture today, so this is advice, not a rule.
+- A seat or a spot is inside another object's bounding box.
+- An `office` floor with no seat: agents there stand.
 - More sessions currently on a floor than it has seats.
-- A rule that an earlier rule always shadows (v1).
-- Objects added to a `preset` floor are not checked against the preset's own
-  furniture (it is not data); use the preview.
+- A building with no `core/huddle`: its idle agents go to the first building's
+  roof.
+- A rule that an earlier rule always shadows.
 
-### 3.6 How it composes with the placement rules
+### 5.9 Seats
 
-Structure and rules are two layers of one document, validated together:
+- **Working seats** of a floor are its `seat` objects in document order, then
+  its `spot`s, then a standing grid that skips object footprints (today's grid,
+  `app.js:1754-1758`). The browser fills them in the order occupants appear in
+  the snapshot (`reducer.py:685`), so every viewer agrees.
+- **Idle seats** are the `idle` objects of the building's roof, in document
+  order, filled by today's huddle logic (`takeSlot`, `app.js:178`). With none,
+  the first building's are used.
+- `IDLE_CAP` (`reducer.py:46`) stays 88 and is a ceiling, not a count: the
+  seed has exactly 22 huddles of 4.
 
-1. **Structure is static.** Space, buildings, floors and objects describe the
-   scene and never look at who is present.
-2. **Rules choose a floor.** Section 6, first match in list order wins, on the
-   server, per session. A rule names a building id and a floor id. It never
-   names an object.
-3. **The floor chooses the seat.** The seats of a floor are its `desk` objects
-   in document order (for a `preset` floor: the preset's desks in today's
-   order, then added desks), then its `spot`s, then a standing grid that skips
-   object footprints (today's grid at `app.js:1754-1758`). The browser
-   allocates seats from that list in the order occupants appear in the
-   snapshot (`sorted by arrival`, `reducer.py:685`), so every viewer agrees.
-4. **Fallback `auto`** is today's group layout (`layoutLive`), over the office
-   and basement floors of the first building, two wings per floor. With the
-   default space it produces today's result.
-5. **Idle** occupants go to the roof of the building they are placed in.
-6. **A structure edit never re-evaluates rules** (the answer cannot change),
-   but it can move people: a deleted desk frees a seat, a new floor order
-   changes heights. A rule edit or an activation re-resolves every occupant.
+## 6. Today's tower as the seed file
 
-## 4. Storage and versioning
+`frontend/world_and_rules.json` ships in the app. It is the world every tenant
+has until someone changes it.
 
-Three tables, created idempotently in `DbSpaceStore.__init__` the way
+| Today, in code | In the seed file |
+|---|---|
+| `LEVELS`, 9 rows (`app.js:105-115`) | one building `main`, 9 floors with ids `b1`, `l`, `1` to `6`, `rf`, the same codes, names and colours, no `height` |
+| `FH`, `BW`, `BD` (`:97`) | `defaults.floor_height` 6.4, `defaults.footprint` 44 x 26 |
+| the theme cases of `layoutLevel` (`:564-640`) | each floor's `objects`: `core` types where a piece repeats, inline shapes for one-off pieces (the vault's floor stripes and pillars, the studio's shirt wall) |
+| `rt.desks`, `rt.spots` | `core/desk` and `core/spot` objects in today's order. The lobby's two seats with no furniture (`:578`) are covered by the note below |
+| `LOUNGE_BLOCKS` (`:168`) | 22 `core/huddle` objects on the roof |
+| vault LEDs, DJ booth | the fixtures `core/server_rack` and `core/dj_booth` |
+| the roof elevator housing (`:636`) | part of the shell, with the rest of the elevator core |
+| sky, ground, sea, traffic, city | `town.scene: "sunset-coast"` |
+| group placement (`layoutLive`) | no rules, `fallback: {"mode": "auto"}` |
+
+Note on the lobby: today it pushes two desk positions behind the counter
+without drawing a desk (`rt.desks.push`, `app.js:578`). The seed needs a type
+that gives a seat and draws nothing; `core/seat` is added to the catalogue for
+it if the proof below shows `core/spot` changes who sits where.
+
+**The proof, and it comes first (card 1).** Before any drawing code changes:
+
+1. Record what today's code draws: run `buildTower` and `layoutLevel` against
+   a recording `Batch` (the `tests/js/capture_golden.mjs` technique) and save
+   the list of boxes with their materials, plus the desk, spot and lounge
+   positions per floor. This is the tower fixture v2 said did not exist.
+2. Expand the seed file with the new, pure expansion code.
+3. The two lists must be equal as sets, and the seat lists equal in order.
+
+If a piece of today's tower cannot be written in the file, this test is where
+it shows, and the answer is a new `core` type or primitive field, not a
+code-drawn exception. Until the test passes, the claim "the same tower from a
+file" is unproven.
+
+**Upgrade writes nothing.** No stored row means the seed, at version 0. The
+first accepted change stores seed-plus-change as version 1. A tenant that
+never edits follows the seed of whatever app version is installed.
+
+**The demo replay keeps the seed.** It depends on `CAST` homes by level index
+(`app.js:139`). When the platform is unreachable and the demo plays, the tab
+draws the seed, whatever is stored.
+
+## 7. Versions and storage
+
+Two tables, created idempotently in the store's constructor the way
 `appearance.DbStore.__init__` does (`appearance.py:215`):
 
 | Table | Columns | Key |
 |---|---|---|
-| `app__the-aw-office__space` | `tenant`, `workspace`, `space_id`, `rev BIGINT`, `doc TEXT` (JSON), `schema_version INT`, `updated_by`, `updated_at` | `(tenant, workspace, space_id)` |
-| `app__the-aw-office__space_history` | the same plus `op TEXT` | `(tenant, workspace, space_id, rev)` |
-| `app__the-aw-office__space_live` | `tenant`, `workspace`, `space_id`, `gen BIGINT`, `updated_at` | `(tenant, workspace)` |
+| `app__the-aw-office__world` | `tenant`, `rev BIGINT`, `doc TEXT` (JSON), `schema_version INT`, `updated_by`, `updated_at` | `(tenant)` |
+| `app__the-aw-office__world_version` | `tenant`, `rev`, `doc`, `op TEXT`, `label TEXT NULL`, `pinned BOOL`, `updated_by`, `updated_at` | `(tenant, rev)` |
 
-- **`rev`** is the revision of one space. Every accepted change adds 1. History
-  keeps the newest 50 revisions per space; restore is "write revision N again
-  as a new revision".
-- **`gen`** is the live generation of the workspace: it grows on every write to
-  the live space and on every activation. It is the only thing the hub reads
-  each tick.
-- **Every mutation is one transaction behind one workspace lock.** Edit,
-  restore, activation and deletion all go through `ctx.db.session(...)`
-  (`src/apps/db_tables.py:107`, a real SQLAlchemy session; the precedent is
-  `research_search_app/deletes.py:51`), never through `execute` or
-  `execute_multi`, which commit each call alone (`db_tables.py:103-105`). The
-  transaction's first statement is
-  `pg_advisory_xact_lock(hashtextextended('the-aw-office:layout:' || tenant || ':' || workspace, 0))`.
-  Everything after it runs under the lock and is released at commit or
-  rollback. Postgres runs these at READ COMMITTED, so each statement after the
-  lock sees what the previous lock holder committed. The lock is advisory
-  because "no row" is a valid state (the default space, generation 0) and a
-  row lock cannot guard a row that does not exist. A hash collision between
-  two workspaces costs a short wait and nothing else.
-- **Inside the lock, in this order:** read the live pointer; read the space
-  row; decide; write. An **edit** does the compare-and-swap on `space`, the
-  history insert, the prune, and bumps `gen` if the pointer it just read names
-  this space. An **activation** checks the target exists (or is `main`), sets
-  the pointer and bumps `gen`. A **deletion** refuses if the pointer it just
-  read names the space, then removes the space and its history. Because the
-  pointer is read under the same lock that activation writes it under, an edit
-  can no longer commit against a pointer that moved, and a deletion can no
-  longer remove a space that became live a moment earlier.
-- **Why one statement was not enough.** v2's first draft put an edit in one
-  CTE and activation in another. Each was atomic alone, and the pair still
-  raced: the edit read "B is a draft", activation made B live at generation
-  12, the edit committed with no bump, and a worker that had drawn B before
-  the edit stayed on the old layout at generation 12 for good.
-- **Compare-and-swap, with a first-write arm** (unchanged from v1): a space
-  that was never stored reports revision 0; `expected_rev = 0` is an atomic
-  `INSERT ... ON CONFLICT DO NOTHING RETURNING rev`, `expected_rev >= 1` is
-  `UPDATE ... WHERE rev = :expected RETURNING rev`. Zero rows returned is a
-  conflict and the caller gets the current revision back.
-- **A write that changes nothing writes nothing.** The service compares the
-  canonical JSON (sorted keys) before and after; equal means no new revision,
-  `changed: false`. This is what makes a retried call harmless.
-- **No row means the default.** No `space` row for `main`: the default space
-  from code, revision 0. No `space_live` row: `main` is live, generation 0.
+- **`rev` is the version and the only number.** Every accepted change adds 1.
+  The live world is always the newest version. There is no live pointer and no
+  separate generation.
+- **Every version is kept as a full copy** in `world_version`, with who made
+  it, how (`op`: the tool or `put`, `restore`, `settings`), and when.
+- **Saving a version** means giving it a `label` and pinning it
+  (`office_save_version`). A pinned version is never pruned. Up to 50.
+- **Loading a version** is two things. *View*: `office_get_world` with `rev`,
+  or the Office opened with `?version=<rev>`, which draws that version's
+  structure with no occupants and changes nothing. *Restore*: write that
+  version again as the newest one (`office_restore_version`). `rev: 0` is the
+  seed.
+- **Retention:** the newest 200 unpinned versions and every pinned one. Older
+  unpinned versions are pruned in the same transaction as the write that
+  pushes them out. This is the one place "every version" has a ceiling; it is
+  a code constant and a storage decision, section 15.
+- **One transaction per change.** Through `ctx.db.session(...)`
+  (`src/apps/db_tables.py:107`; precedent `research_search_app/deletes.py:51`),
+  never `execute`, which commits each call alone. First statement:
+  `pg_advisory_xact_lock(hashtextextended('the-aw-office:world:' || tenant, 0))`.
+  Then: read the row, apply the change to the document, validate, write the
+  row, insert the version, prune. The lock makes read-change-write safe when
+  the caller sent no `expected_rev`; it is advisory because "no row" is a valid
+  state.
+- **Compare-and-swap is still offered.** A caller that sends `expected_rev`
+  and is stale gets `conflict` and the current version. A world never stored
+  reports version 0.
+- **A change that changes nothing writes nothing.** Canonical JSON (sorted
+  keys) before and after; equal means no new version and `changed: false`.
+  This is what makes a retried call harmless.
+- **No `.sql` migration.** Both tables are new and `ctx.db.create` is
+  idempotent, so `"migrations": {}` stays (`aw-app.json:82`). Later shape
+  changes bump `v` and are upgraded in the tolerant reader. If a migration
+  file is ever added it must not contain `:word` (the runner passes SQL through
+  `text()`).
 
-### Migration from today's hardcoded layout
+## 8. How live clients get a change
 
-- **No data migration and no `.sql` file.** All three tables are new and
-  `ctx.db.create` is idempotent, so `"migrations": {}` stays
-  (`aw-app.json:82`). `default_space()` returns today's tower from code: the
-  nine rows of `LEVELS` (`app.js:105-115`) as nine floors with ids `b1`, `l`,
-  `1` to `6`, `rf`, all `preset`, no `height` (so 6.4), no objects, no rules.
-- **The default must draw the same picture.** `preset` floors go through the
-  existing `layoutLevel` cases, and a stack of equal heights gives the same
-  numbers as today's `makeStack`. Card 4 proves it with a tower fixture
-  (section 11).
-- **The first write** to `main` stores default-plus-change at revision 1.
-- **Later shape changes** bump `v` and are upgraded in the tolerant reader. The
-  first schema change to a table adds `"migrations": {"dir": "migrations"}`;
-  those files must not contain `:word` (the runner passes SQL through `text()`).
-- **`tower_name`** keeps working: it names the first building of a space whose
-  building `name` is null.
+The mechanism is the one the looks revision already uses.
 
-## 5. How live clients get a change
-
-The mechanism is the one the reload signal and the looks revision already use.
-The reload *action* (clear caches, reload the page) is not used for layout.
-
-1. **Signal.** `hub.py` gains `layout_source`, a twin of `reload_source`
-   (`hub.py:84`), read once per tick next to `_refresh_reload` (`hub.py:180`).
-   It returns `{space, gen}` from `space_live`. `status()` (`hub.py:153`) gains
-   `layout: {space, gen}`, present only after the first read, like `reload`.
-   Delivery is about 2 s on any worker; the worker that took the MCP call
-   pushes at once through a `set_layout` twin of `set_reload` (`hub.py:191`).
-2. **Server reaction.** The tick's `{space, gen}` read is only a trigger.
-   When it differs from what the hub holds, the hub calls
-   `store.read_live()`: **one `SELECT`** that joins `space_live` to `space`
-   and returns `space`, `gen`, `rev` and `doc` together (a `VALUES` row for
-   the workspace left-joined to both tables, so "no row" still yields `main`,
-   generation 0 and the default document). One statement is one snapshot, and
-   writers commit the document and the generation together (section 4), so the
-   pair is always consistent. The hub labels everything with the `gen` that
-   read returned, never with the trigger's value: if a write lands between the
-   two reads, the hub simply publishes the newer generation with its own
-   document. It then
+1. **Signal.** `hub.py` gains `world_source`, a twin of `reload_source`
+   (`hub.py:84`), read once per tick: one primary-key lookup returning `rev`.
+   `status()` (`hub.py:153`) gains `world: {rev}`. Delivery is about 2 s on any
+   worker; the worker that took the write pushes at once through a twin of
+   `set_reload` (`hub.py:191`).
+2. **Server reaction.** When `rev` differs from what the hub holds, it reads
+   `rev` and `doc` together (one row, one statement, so they cannot disagree),
    compiles the rules, re-resolves every occupant, calls `reducer.rebase()`
-   (`reducer.py:626`) and broadcasts a fresh snapshot, the path a roster change
-   already takes (`hub.py:351-355`). The snapshot gains `layout: {space, gen}`
-   (what its placements were resolved against) and each occupant gains `b` and
-   `f`. The snapshot does **not** carry buildings, floors or objects.
-3. **Structure route.** `GET api/layout/structure` returns the live space
-   without `rules` and `fallback`, plus `gen`, behind the looks read gate
-   (`routes.py:278-293`: a member's identity or the master key). It uses the
-   same `read_live()` and returns the `gen` that came with the document, so a
-   structure and its label cannot disagree either. The browser
-   fetches it when the `gen` it has drawn differs from the one on a status
-   frame or a snapshot, rebuilds the buildings in place, then applies the
-   snapshot. A snapshot for a `gen` the tab has not drawn yet is held, newest
-   only, until a structure with that `gen` or a later one arrives; a structure
-   older than the held snapshot is refetched, not applied.
-4. **Old tabs.** `SNAPSHOT_VERSION` and `VIEWER_V` go to 3; a tab running older
-   code reloads itself on the first v3 snapshot (`app.js:1981`). That is the
-   one place a page reload happens, and it is existing behaviour.
-5. **Drafts cost nothing.** A write to a space that is not live changes no
-   `gen`, so no viewer is disturbed. This is the reason to build in a draft and
-   activate once: an agent adding 60 desks one call at a time to the live space
-   would rebuild every open tab 60 times.
-6. **Poll transport and reconnects** need nothing new: the signal is a level on
-   the status frame, which both transports already carry (`hub.py:91`, `:121`).
-7. **The broadcast page keeps drawing the default space.** Its surface is
-   closed by construction and a layout carries free text (names, signs). See
-   question 12.
+   (`reducer.py:626`) and broadcasts a fresh snapshot. The snapshot gains
+   `world: {rev}` and each occupant gains `b` and `f`. It does **not** carry
+   the structure.
+3. **Structure route.** `GET api/world/structure` returns the live document
+   without `rules` and `fallback`, plus `rev`, behind the looks read gate
+   (`routes.py:278-293`). `?rev=N` returns a stored version. The tab fetches it
+   when the `rev` it has drawn differs from a status frame or a snapshot,
+   rebuilds in place, then applies the snapshot. A snapshot for a `rev` the tab
+   has not drawn is held, newest only, until that structure arrives.
+4. **Bursts.** An agent that makes 60 small edits produces 60 versions. The
+   tab draws only the newest: it starts at most one rebuild at a time and
+   skips to the latest `rev` when one finishes. `office_apply` (one version for
+   many operations) is the recommended way and the tool descriptions say so.
+5. **Old tabs.** `SNAPSHOT_VERSION` and `VIEWER_V` go to 3; a tab running
+   older code reloads itself on the first v3 snapshot (`app.js:1981`).
+6. **The broadcast page keeps drawing the seed** until card 8, which sends it
+   the structure with every `text` part, name, label and id removed, so the
+   page still cannot carry free text.
 
-## 6. Rule matching (unchanged from v1)
+## 9. Rule matching
 
 A rule matches when **every matcher it names** matches (AND). OR is two rules.
 A matcher is `{"glob": "..."}` or `{"regex": "..."}`, always a **full match**,
@@ -502,132 +668,55 @@ case sensitive.
 | Matcher | Tested against | Source |
 |---|---|---|
 | `agent` | the occupant's agent slug (for a workflow's own avatar, the workflow slug) | `run.agent` |
-| `kind` | `agent` or `workflow` (plain value, no pattern) | `run.kind` |
+| `kind` | `agent` or `workflow` (plain value) | `run.kind` |
 | `group` | the agent's group slug | roster (`reducer.py:121`) |
-| `workflow` | slug of the nearest workflow run above the occupant's deciding run (or the run itself when it is a workflow run) | walk `parent_run_id`, at most 16 hops |
+| `workflow` | slug of the nearest workflow run above the deciding run | walk `parent_run_id`, at most 16 hops |
 | `caller` | agent slug of the direct parent run. `caller` + `agent` is the agent-to-agent rule | `Reducer._parent()` |
+| `workspace` | **new.** The deciding run's execution workspace | `run.workspace` (section 4.2) |
+
+`place` is `{"building": "<id>", "floor": "<id>"}` or, **new**,
+`{"building": "<id>"}` alone: the occupant goes to that building and the
+group layout picks the floor there, the way `auto` does in the first building.
+
+Unchanged from v2:
 
 - **Deciding run**: the occupant's most recently started active run. With no
   active run, the placement it already has stays.
-- **Re-evaluated** when the session's set of active runs changes: a run starts,
-  or a run ends while another is still active (`apply_runs`, `reducer.py:281`).
-  Also when a parent run that was unknown becomes known, when the roster changes
-  the agent's group, and when the live generation changes. Never on a timer.
-- **Unknown context does not match.** A rule with `workflow` or `caller` cannot
-  match an occupant whose lineage is not known; evaluation continues down the
-  list.
-- **Missing ancestors are fetched, with a bound.** The poll reads the newest
-  100 runs plus the running ones (`hub.py:306-308`), and its per-id lookups
-  only cover runs it already tracks as active (`hub.py:313-319`). The hub looks
-  a missing parent up with `GET /api/runs/{id}?summary=true` through the same
-  tenant-bound client, for ancestors of deciding runs only, at most 10 lookups
-  per poll, up to the 16-hop limit. The result goes into a lineage-only cache
-  (id, agent, kind, `parent_run_id`; 2,000 entries, dropped on tenant flush)
-  that `_parent()` consults after `self.runs`. It must **not** go through
-  `apply_runs`, which would admit an occupant. A 404 is remembered as "unknown"
-  and not retried.
-- **First match wins.** No scoring, no specificity.
-- **Fallback** when nothing matches: `{"mode": "auto"}` is today's group layout
-  across the first building, `{"mode": "floor", "building", "floor"}` sends
-  everyone unmatched to one floor.
-- **Engine**: RE2 through `google-re2` in `runtime.pip_requires`. The Office is
-  Tier-1 in-process: a catastrophic pattern under `re` would stall the whole
-  workspace API, and patterns are written by agents over MCP. If RE2 cannot be
-  installed, regex matchers are refused at write with a clear error and glob
-  keeps working; there is no fallback to `re`.
+- **Re-evaluated** when the session's set of active runs changes, when an
+  unknown parent becomes known, when the roster changes the agent's group, and
+  when the world version changes. Never on a timer.
+- **Unknown context does not match**, and evaluation continues down the list.
+- **Missing ancestors are fetched, with a bound**: `GET /api/runs/{id}?summary=true`
+  for ancestors of deciding runs only, at most 10 per poll, up to 16 hops, into
+  a lineage-only cache (2,000 entries, dropped on tenant flush) that must not
+  go through `apply_runs`.
+- **First match wins.** No scoring.
+- **Fallback**: `{"mode": "auto"}` is today's group layout in the first
+  building; `{"mode": "floor", "building", "floor"}` sends everyone unmatched
+  to one floor.
+- **Engine**: RE2 through `google-re2`. The Office runs inside the workspace
+  API process and patterns are written by agents. If RE2 cannot be installed,
+  regex matchers are refused at write and glob keeps working; there is no
+  fallback to `re`.
+- **Idle** occupants go to the idle seats of the building they are placed in.
 
-Pure module `the_aw_office_app/placement.py` (no IO, same discipline as
-`reducer.py`): `compile(doc)`, `resolve(compiled, ctx) -> {building, floor,
-rule_id | None}`, `explain(compiled, ctx)`.
+Pure module `the_aw_office_app/placement.py`: `compile(doc)`,
+`resolve(compiled, ctx)`, `explain(compiled, ctx)`.
 
-## 7. Where it lands
+## 10. Editing surfaces
 
-Backend (`the_aw_office_app/`):
+### 10.1 Conventions for every MCP tool
 
-- `space.py` (new): the document validator, `default_space()`, the canonical
-  form, the edit operations (one pure function per operation: document in,
-  document out), the store protocol with `MemorySpaceStore` and `DbSpaceStore`.
-- `placement.py` (new): section 6.
-- `preview.py` (new, pure): elevations, seat lists, the top-down text plan, the
-  diff between two documents.
-- `mcp/handler.py:14-60`: today one tool and one callback. Becomes a tool
-  table (name, schema, handler, needs-master flag) so each tool carries its own
-  gate; `office_reload_clients` keeps its behaviour.
-- `routes.py`: `_layout_tenant()` (credential tenant, section 9);
-  `mcp_post` (`:246`) passes the caller's key class to the handler;
-  `GET api/layout/structure`, `GET api/layout` (full document, same read
-  gate), `GET api/placements`.
-- `plugin.py:34-44`: build the space store next to the looks and reload stores
-  with the same refused-grant fallback, pass it to `build_routes`.
-- `reducer.py`: an occupant gains `b` / `f` (`_admit` `:190`, `_occupant_view`
-  `:661`); `apply_runs` (`:281`) re-resolves; `_parent` (`:353`) reads the
-  lineage cache; new delta `relocate {occ, b, f}`; `snapshot()` (`:673`) gains
-  `layout: {space, gen}`. The reducer takes the compiled layout as a plain
-  argument and stays IO-free.
-- `hub.py`: `layout_source`, `set_layout`, `layout` on `status()`, reload and
-  rebase on a new generation, the bounded ancestor lookup in `_poll` (`:295`),
-  and `_flush` (`:256`) also drops the compiled layout.
-- `aw-app.json`: the new tool names in `contributes.mcp.provides` (`:59-61`),
-  `google-re2` in `pip_requires`, one new setting (section 8.3).
-- `frontend/object_types.json` (new): the catalogue.
-- Untouched: `sanitize.py`, `ap_client.py`, `answer.py`, `appearance.py`,
-  `reload.py`, `broadcast.py`, `stress.py`.
-
-Frontend:
-
-- `frontend/layout.js` (new module): the stack (`makeStack` takes a list of
-  heights), the catalogue loader, `expand(object) -> boxes` (object-local boxes
-  rotated and placed, fed to `Batch.add`, which already takes a rotation,
-  `app.js:285`), seat lists, and the structure fetch. `makeStack` leaves
-  `app.js` on purpose: it was kept inline because the broadcast relay serves an
-  explicit file list (`app.js:118`), so `layout.js` and `object_types.json`
-  must be added to `broadcast.STATIC` and to the streamer's scoped key in the
-  same release.
-- `frontend/app.js`, step A (one building, data driven):
-  - `LEVELS` (`:105`) becomes data from the structure; `TOP`, `LOBBY`,
-    `ROOM_ORDER` (`:1743`), `roomSlotsCache` (`:1745`) derive from it.
-  - Every use of `FH` (24 lines) becomes the floor's own height (`rt.h`):
-    walls, windows, fins, pillars, glass (`:498-512`), heat slabs (`:671`).
-    `levelY` becomes a running sum and stays continuous for a fractional index,
-    which the lifts rely on (`:125`).
-  - `layoutLevel` (`:556`): `preset` floors run today's `switch` unchanged, then
-    every floor draws its `objects` through `expand`. Desks and spots from
-    objects are appended to `rt.desks` / `rt.spots`.
-  - `buildTower` (`:477`) becomes rebuildable: one parent group per building,
-    disposed and rebuilt on a new generation. `buildFloors` (`:1526`) loses its
-    build-once guard. `goHome` (`:1104`) stops assuming level 5 and scales its
-    distance with the building height. `buildElevators` (`:643`) already spans
-    `levelY(0)` to `levelY(TOP)`.
-  - `layoutLive` (`:1763`) seats rule-placed occupants on their floor (section
-    3.6) and keeps the group algorithm for `auto` ones.
-  - `?space=<id>` draws a draft space, structure only, with no occupants.
-- Step B, several buildings: unchanged from v1. A `Building` object owns what
-  are module globals today (`LEVELS`, `TOP`, `levelY`, `LV`, `HX`/`HZ`), its
-  elevators, sign band and pit. `planTo` (`:777`) gains a lobby-to-lobby street
-  hop. Camera overview, minimap (`:1369`) and the floor panel get a building
-  selector.
-
-## 8. MCP surface
-
-Server `the-aw-office` on the existing route (through the gateway:
-`aw__the_aw_office__*`). 26 new tools next to `office_reload_clients`.
-
-### 8.1 Conventions for every tool
-
-- **No tool takes a tenant or a workspace.** The target is always the
-  workspace the call lands in (section 9).
-- **`space`** is optional everywhere and defaults to the live space.
-- **Every write takes** `expected_rev` (optional; given and stale means
-  refused with the current revision; omitted means apply to the latest),
-  `dry_run` (optional boolean) and `actor` (optional label, 60 characters,
-  cleaned like `clean_reason` in `reload.py:29`; stored in `updated_by` as
-  `mcp:<actor>`. It is a claim, not an identity: the gateway presents one key
-  for every agent).
-- **Every write returns** one JSON object as the text content:
+- **No tool takes a tenant or a workspace.**
+- **Every write takes** `expected_rev` (optional), `dry_run` (optional) and
+  `actor` (optional label, 60 characters, cleaned like `clean_reason` in
+  `reload.py:29`, stored as `mcp:<actor>`; a claim, not an identity).
+- **Every write returns**
 
   ```json
-  {"ok": true, "space": "main", "rev": 7, "changed": true, "live": true,
-   "gen": 12, "dry_run": false, "warnings": [], "diff": {"added": [], "removed": [], "changed": []}}
+  {"ok": true, "rev": 7, "changed": true, "dry_run": false, "warnings": [],
+   "cost": {"instances": 1840, "special_materials": 9, "text": 3, "bytes": 41200},
+   "diff": {"added": [], "removed": [], "changed": []}}
   ```
 
   A refused write returns `isError: true` with
@@ -635,405 +724,523 @@ Server `the-aw-office` on the existing route (through the gateway:
   Codes: `invalid`, `conflict`, `not_found`, `exists`, `limit`, `forbidden`,
   `disabled`, `unavailable`.
 - **`dry_run: true`** runs the same code up to the store and returns the same
-  answer with `"dry_run": true` and the revision the write would have produced.
-  Nothing is stored and no viewer is told.
-- **Ids are chosen by the caller**, so an upsert sent twice lands on the same
-  entity, and the second call returns `changed: false` at the same revision.
+  answer. Nothing is stored and no viewer is told.
+- **Ids are chosen by the caller**, so an upsert sent twice returns
+  `changed: false` the second time.
 
-### 8.2 Tools
+### 10.2 MCP tools
 
-Read tools:
+Server `the-aw-office` on the existing route. 25 tools next to
+`office_reload_clients`.
+
+Read:
 
 | Tool | Inputs | Returns |
 |---|---|---|
-| `office_list_spaces` | none | each space: `id`, `name`, `rev`, `live`, counts of buildings, floors, objects, rules, `updated_at`, `updated_by`; plus `gen` and the limits |
-| `office_get_space` | `space?`, `rev?` (a history revision), `include?` (any of `objects`, `rules`; both by default) | the document, plus computed values per floor: base height, height, seat count |
-| `office_get_floor` | `space?`, `building`, `floor` | the floor, its objects, its ordered seat list with coordinates, and whether each seat comes from the preset or from an object |
-| `office_list_object_types` | none | the catalogue: every type with default size, resizable dimensions and bounds, property schema, what it gives, plus the interior bounds, keep-out zones and height limits |
-| `office_list_history` | `space?` | revisions held: `rev`, `op`, `updated_by`, `updated_at` |
-| `office_list_placements` | none | where every present session is and which rule put it there; `live: false` with roster-only resolution when the hub is not polling |
-| `office_explain_placement` | `agent?`, `workflow?`, `caller?`, `group?`, `kind?`, `space?`, `doc?` | the building and floor that context would get, the rule that won, and a per-rule trace. `doc` tests an unsaved document |
+| `office_get_world` | `rev?`, `include?` (any of `objects`, `rules`, `catalogues`) | the document (this **is** `world_and_rules.json`), plus computed values per floor: base height, height, seat count |
+| `office_get_floor` | `building`, `floor` | the floor, its objects, its ordered seat list with coordinates |
+| `office_list_catalogues` | `catalogue?` | `core` and the custom ones: every type with its parts count, bounding box, `gives`, `params`; every template with its object count |
+| `office_get_limits` | none | the caps of 5.8, the current `defaults`, and the live world's cost against the caps |
+| `office_list_versions` | `pinned_only?` | versions held: `rev`, `op`, `label`, `pinned`, `updated_by`, `updated_at` |
+| `office_list_placements` | none | where every present session is and which rule put it there; `live: false` when the hub is not polling |
+| `office_explain_placement` | `agent?`, `workflow?`, `caller?`, `group?`, `kind?`, `workspace?`, `doc?` | the building and floor that context would get, the rule that won, a per-rule trace |
 
-Space tools:
-
-| Tool | Inputs | Does |
-|---|---|---|
-| `office_create_space` | `id`, `name?`, `from?` (`default`, `empty`, or a space id to copy) | creates a draft. Same id and same resulting document: `changed: false`. Same id, different content: `exists` |
-| `office_update_space` | `space?`, `name?`, `defaults?`, `fallback?` | changes the fields given |
-| `office_put_space` | `space`, `doc` | replaces the whole document (creates the space if absent). This is "through the configuration": an agent or a person writes the document of section 3 and puts it |
-| `office_activate_space` | `space`, `expected_live?` | makes a draft the live space. Re-resolves every occupant. Activating the live space: `changed: false` |
-| `office_restore_space` | `space?`, `rev` | writes a history revision again as a new revision. `rev: 0` on `main` is "back to the built-in tower" |
-| `office_delete_space` | `space` | removes a draft and its history. Refused for the live space and for `main`. Deleting what is not there: `changed: false` |
-
-Building, floor and object tools:
+Whole world and versions:
 
 | Tool | Inputs | Does |
 |---|---|---|
-| `office_upsert_building` | `space?`, `building` (`id` and any fields), `position?` (index, or `before` / `after` an id), `mode?` | creates or changes a building. A new building needs its `floors` (at least lobby, one office, roof) |
-| `office_delete_building` | `space?`, `building` | refused for the first building and for one a rule targets |
-| `office_upsert_floor` | `space?`, `building`, `floor` (`id` and any fields, including `height`, `furnishing`, `objects`), `position?`, `mode?` | creates or changes a floor; `position` moves it in the stack |
-| `office_delete_floor` | `space?`, `building`, `floor` | refused for a lobby, a roof, the last office floor, and a floor a rule targets |
-| `office_upsert_objects` | `space?`, `building`, `floor`, `objects` (1 to 100) | creates or changes objects by id. Fields not sent on an existing object keep their value |
-| `office_delete_objects` | `space?`, `building`, `floor`, `ids` | removes objects; unknown ids are ignored and reported |
+| `office_put_world` | `doc` | replaces the whole document. This is "by specification": write the file, put it |
+| `office_update_world` | `town?`, `defaults?`, `fallback?` | changes the fields given |
+| `office_save_version` | `label`, `rev?` | names and pins a version (the current one by default) so it is never pruned |
+| `office_restore_version` | `rev` | writes that version again as the newest. `rev: 0` is the seed |
 
-`mode` is `upsert` (default), `create` (refused with `exists` if the id is
-there) or `update` (refused with `not_found` if it is not).
-
-Rule tools (v1's eight become three; the semantics are v1's):
+Buildings, floors, objects, catalogues:
 
 | Tool | Inputs | Does |
 |---|---|---|
-| `office_upsert_rule` | `space?`, `rule` (`id`, `name`, `enabled`, `match`, `place`), `position?` | creates or changes a rule; a new rule goes last unless `position` says otherwise |
-| `office_delete_rule` | `space?`, `rule` | removes it |
-| `office_reorder_rules` | `space?`, `ids` | replaces the order; must list exactly the current ids |
+| `office_upsert_building` | `building` (`id` and any fields), `position?`, `mode?` | creates or changes a building. A new one needs lobby, one office floor and roof; they may be empty |
+| `office_delete_building` | `building` | refused for the first building and for one a rule targets |
+| `office_upsert_floor` | `building`, `floor` (`id` and any fields), `position?`, `mode?`, `template?` | creates or changes a floor. A new floor has no objects unless `objects` or `template` is given |
+| `office_delete_floor` | `building`, `floor` | refused for a lobby, a roof, the last office floor, a floor a rule targets |
+| `office_upsert_objects` | `building`, `floor`, `objects` (1 to 100) | creates or changes objects by id |
+| `office_delete_objects` | `building`, `floor`, `ids` | removes objects; unknown ids are ignored and reported |
+| `office_upsert_catalogue` | `catalogue`, `types?`, `templates?` | creates a custom catalogue or merges entries into it by id |
+| `office_delete_catalogue_entries` | `catalogue`, `types?`, `templates?`, `all?` | refused while objects use a type; the answer lists them |
 
-Batch, validate and preview:
+`mode` is `upsert` (default), `create` or `update`.
+
+Rules:
 
 | Tool | Inputs | Does |
 |---|---|---|
-| `office_apply` | `space?`, `ops` (1 to 200 entries, each `{"op": "<tool name without office_>", ...that tool's inputs}`) | applies every operation in order to one copy of the document, validates the result once, and stores **one** revision. Any failure stores nothing and names the failing index |
-| `office_validate` | `doc`, or `space?` with optional `ops` | never writes. Returns `valid`, `errors`, `warnings`. Without `doc` or `ops` it re-checks what is stored |
-| `office_preview` | `doc`, or `space?` with optional `ops` or `rev?` | never writes. Returns, per building: each floor's base height, height and seat count, the building's total height; per floor a top-down text plan (one character per 2 units: desks, spots, decor, keep-out zones); the diff against the stored document; who would move among the sessions present now (`live: false` if the hub is idle); and `preview_url`, the Office with `?space=<id>` for a person or a browser tool to look at |
+| `office_upsert_rule` | `rule`, `position?` | creates or changes a rule |
+| `office_delete_rule` | `rule` | removes it |
+| `office_reorder_rules` | `ids` | replaces the order; must list exactly the current ids |
 
-`office_preview` cannot return a picture: the Office renders in the browser and
-this code runs inside the workspace API process. The text plan and the numbers
-are what an agent reasons on; the URL is for eyes. A preview of an unsaved
-`doc` has no URL (there is nothing stored to draw): put it in a draft first.
+Batch, validate, preview:
 
-### 8.3 Permissions
+| Tool | Inputs | Does |
+|---|---|---|
+| `office_apply` | `ops` (1 to 200, each `{"op": "<tool name without office_>", ...}`) | applies every operation in order to one copy, validates once, stores **one** version. Any failure stores nothing and names the failing index |
+| `office_validate` | `doc`, or `ops` | never writes. `valid`, `errors`, `warnings`, `cost` |
+| `office_preview` | `doc`, or `ops`, or `rev` | never writes. Per building: heights, seat counts; per floor a top-down text plan (one character per 2 units); the diff against the live world; who would move; and for a stored `rev`, `preview_url` (the Office with `?version=<rev>`) |
 
-- **A `tools/call` for any layout tool needs the workspace key**: the verified
-  claims core attaches must have `api_key` true and `scoped` not set. Today's
-  route lets a scoped key call a tool (`routes.py:256`); that stays true for
-  `office_reload_clients` only. The streamer's scoped key therefore cannot read
-  rules or change the layout.
-- **A browser session cannot call tools** (existing rule, `routes.py:253-263`).
-- **Read tools use the same gate as write tools.** Rules name agents and
-  workflows; they are configuration, not a public feed.
-- **A human switch.** One new setting in `config_schema`, next to `tower_name`:
+There is no picture of an unsaved document: the Office renders in the browser
+and this code runs in the API process. The text plan, the numbers and the cost
+are what an agent reasons on. To look at something with eyes, apply it and
+open the Office; if it is wrong, restore the previous version.
+
+### 10.3 The JSON file
+
+The document is the interface, not an export format with a second meaning:
+
+- `office_get_world` and `office_put_world` over MCP.
+- `GET api/world` (the full file, with rules) and `PUT api/world` over REST.
+- Download and upload in the settings card.
+- The seed in the package.
+
+All four are the same shape and go through the same validator. A file
+downloaded from one tenant and uploaded in another is valid there: the
+document holds no tenant, no workspace binding and no credential. Rules in it
+name agent, workflow and workspace slugs, which simply match nothing where
+they do not exist.
+
+### 10.4 The settings card
+
+A panel in the app's settings, in the workspace's own settings page. Simple on
+purpose.
+
+- **Manifest.** Two entries in `contributes.settings_panels`: the existing
+  settings form (`"schema_ref": "#/config_schema"`, the shape at
+  `repos/aw-app-aws/aw-app.json:39`) and a window panel
+  (`"window": "the-aw-office.settings"`, the shape at
+  `repos/aw-app-agents-platform-runners/aw-app.json:83`). The window is
+  declarative with one iframe onto `/api/apps/the-aw-office/settings`, like
+  `windows/main.json`.
+- **The page** (`frontend/settings.html`, `frontend/settings.js`) shows:
+  1. the live version, who changed it and when, and its cost against the caps;
+  2. **Download** `world_and_rules.json`;
+  3. **Upload or paste** a file, **Validate** (errors with their paths,
+     warnings, a summary of what would change), then **Apply**;
+  4. the version list with **View** (opens the Office at `?version=`),
+     **Restore** and **Name** (pin);
+  5. **Reset to the built-in tower** (restore version 0).
+- It has no per-object form and no drag and drop. Editing a desk means editing
+  the file or asking an agent.
+- **Confirmations are inline.** No `confirm()` and no modal: the page is an
+  iframe.
+- **REST behind it:** `GET api/world`, `GET api/world/versions`,
+  `POST api/world/validate`, `PUT api/world`, `POST api/world/restore`,
+  `POST api/world/versions/{rev}/pin`. Reads use the looks read gate. Writes
+  use the looks write gate (`routes.py:305-322`: identity, live membership,
+  role, CSRF) and are recorded as `settings:<sub>`.
+
+### 10.5 Permissions
+
+- **A `tools/call` for any world tool needs the workspace key**: verified
+  claims with `api_key` true and `scoped` not set. Today's route lets a scoped
+  key call a tool (`routes.py:256`); that stays true for
+  `office_reload_clients` only.
+- **Read tools use the same gate as write tools.** Rules name agents,
+  workflows and workspaces.
+- **A browser session cannot call tools** (`routes.py:253-263`).
+- **A human switch.** One new setting next to `tower_name`:
   `layout_mcp_writes` (boolean, default true, "Allow agents to change the
-  Office layout through MCP"). Off: every layout write answers `disabled`,
-  reads keep working. It is read lazily from `ctx.config` on each call, so it
-  takes effect without a restart.
-- **Who the workspace key is.** Every agent that reaches the gateway presents
-  it. So "may write" means "any agent of this workspace", and the safety net is
-  the history, restore, drafts and the switch above. Question 10.
-- **REST.** `GET api/layout/structure`, `GET api/layout` and
-  `GET api/placements` use the looks read gate. There is no REST write in the
-  first cards; it arrives with the in-office editor (card 7), behind the looks
-  write gate (`routes.py:305-322`: identity, live membership, role, CSRF).
+  Office through MCP"). Off: every MCP write answers `disabled`; reads and the
+  settings card keep working. Read lazily from `ctx.config` on each call.
+- **Who can edit the town.** Any agent that reaches the host workspace's
+  gateway, and any member of the host workspace with a write role. An agent
+  that runs on another workspace of the tenant is *shown* in the town but
+  cannot *edit* it unless it is given the host workspace's gateway.
 
-## 9. Tenant isolation (hard rule: no cross-tenant leakage)
+## 11. Tenant isolation (hard rule: nothing crosses a tenant)
 
-- **Rows are keyed `(tenant, workspace, ...)`** inside the workspace's own
-  schema, the same double boundary as looks and the reload signal.
-- **No tool, route or document field names a tenant or a workspace.** Workspace
-  is `AW_WORKSPACE` (`viewer.workspace_slug`, `viewer.py:72`).
-- **The tenant of a layout call is the tenant of the stored credential, read on
+- **World rows are keyed by tenant.** Looks and reload rows keep
+  `(tenant, workspace)`.
+- **The tenant of a world call is the tenant of the stored credential, read on
   that call** (`ap_client.read_credentials`, `ap_client.py:69`;
-  `token_tenant`, `:79`). It is **never** `hub.tenant`, which can be stale
-  after the poller stopped (section 1). No credential: the call answers
-  `unavailable` and nothing is read or stored. Nothing is ever stored under an
-  empty tenant.
-- **The hub side** already flushes all state when the credential changes tenant
-  (`hub.py:274-277`). The compiled layout, the lineage cache and the `layout`
-  signal go with it, and `layout_source` is called with the new tenant.
+  `token_tenant`, `:79`). Never `hub.tenant`, which can be stale. No
+  credential: the call answers `unavailable` and nothing is read or stored.
+  Nothing is ever stored under an empty tenant.
+- **No tool, route or document field names a tenant.** The validator refuses
+  unknown keys, so a document cannot smuggle one in.
+- **A credential swapped to another tenant** leaves the old tenant's world in
+  the table under its own key, unreachable from the new tenant. The hub
+  already flushes all state on that swap (`hub.py:274-277`); the compiled
+  world, the lineage cache and the `world` signal go with it.
+- **`workspace` is a slug inside the tenant.** It reaches the hub from AP-MT,
+  which filters by the token's tenant before anything else. It is used for
+  matching only and is not sent to browsers.
 - **Structure and rules are separated on the wire.** The snapshot carries
-  `layout: {space, gen}` and per-occupant building and floor ids. The structure
-  route carries names, heights and objects, never rules. Rules are served only
-  by `api/layout` and the MCP tools.
-- **Free text is bounded and inert.** Names and sign text follow the
-  `tower.py` rule (1 to 40 characters, no control characters) and are drawn as
-  text on a canvas or with `textContent`, never as markup.
-- **The broadcast surface gets nothing new.** `/state` keeps its closed schema.
-- **Space ids are not global.** `main` in one workspace and `main` in another
-  are different rows. There is no cross-workspace copy tool.
-- **Tests that must exist**: two tenants on `MemorySpaceStore`, every tool
-  called under A sees and changes nothing of B; a credential swapped to another
-  tenant while the hub is stopped, then a write, lands under the new tenant; a
-  call with no credential stores nothing; a scoped key gets `forbidden` from
-  every layout tool; the structure route never contains the key `rules`.
+  `world: {rev}` and per-occupant building and floor ids. The structure route
+  carries names, colours, shapes and catalogues, never rules. Rules are served
+  only by `GET api/world` and the MCP tools.
+- **Free text is bounded and inert.** Names, labels and `text` parts follow
+  the `tower.py` rule and are drawn on a canvas or with `textContent`.
+- **Shapes cannot reach out.** No field of a part can hold a URL or code
+  (5.7).
+- **The broadcast surface gets nothing new** until card 8, and then no text.
+- **Tests that must exist:** two tenants on the memory store, every tool and
+  route called under A sees and changes nothing of B; a credential swapped
+  while the hub is stopped, then a write, lands under the new tenant; no
+  credential stores nothing; a scoped key gets `forbidden` from every world
+  tool; the structure route never contains the key `rules`; a document with a
+  `tenant` or `workspace` key at any level is refused; `workspace` never
+  appears in a snapshot, a delta or the structure.
 
-## 10. Rejected, and why
+## 12. Where it lands
 
-New in v2:
+Backend (`the_aw_office_app/`):
 
-- **Agents define their own geometry (meshes, arbitrary box lists per
-  object).** Runner-up for objects, and `box` gives a controlled version of it.
-  A free geometry format needs its own validator, its own limits on draw calls,
-  and makes every object a bespoke thing the next agent cannot reason about. A
-  typed catalogue keeps the Office looking like one place. I would add types to
-  the catalogue before I would open the format.
-- **Presets turned into data (each theme becomes a list of catalogue objects,
-  copied into the floor when it is created).** Runner-up for furnishing, and
-  the cleaner model: a floor would always be exactly its object list. Rejected
-  for now because the default tower must look identical and the presets contain
-  things outside any catalogue (animated pool, vault LEDs wired to fixed
-  positions at `app.js:660`, emissive lab vials). I would switch when someone
-  needs to move one piece of a preset.
-- **One space per workspace (v1's model).** Simpler storage. But "agents could
-  create spaces" was asked for, and without drafts the only way to preview a
-  big change is to apply it to what everyone is watching.
-- **Layout inside every snapshot (v1).** A space can reach 256 KB with objects
-  and a snapshot goes to every subscriber on every roster change. The looks
-  pattern (signal on the status frame, content on its own route) already
-  solved this.
-- **Telling clients to reload the page on a layout change** (reusing
-  `office_reload_clients` as is). Cheapest to build. Every edit would blank
-  every tab and every OBS source for seconds, and the reload path refetches
-  the app's files on purpose.
-- **Idempotency keys.** They need a key table with expiry. Caller-chosen ids
-  plus "a write that changes nothing writes nothing" give the same safety for
-  retries with no new state.
-- **YAML as a stored or accepted format.** A second parser in an in-process
-  app (PyYAML is not a dependency, `aw-app.json:18-20`), with its own type
-  surprises, for no capability. An agent that prefers YAML converts before
-  `office_put_space`.
-- **Free rotation and free building positions.** Overlap checks stay exact and
-  cheap with four rotations and a fixed street grid. Both can be opened later
-  without changing stored documents.
-- **Per-object permissions or locks.** One document, one gate.
-- **Server-rendered preview images.** No GPU and no browser in the API process.
+- `world.py` (new): the validator, the seed loader, the canonical form, the
+  edit operations (one pure function each: document in, document out), the
+  store protocol with a memory store and a Postgres store.
+- `shapes.py` (new, pure): expand an object into primitives, bounding boxes,
+  the cost count. The Python twin of the browser's expansion.
+- `placement.py` (new): section 9.
+- `preview.py` (new, pure): elevations, seat lists, the text plan, the diff.
+- `sanitize.py:139`: `run()` keeps `workspace`.
+- `mcp/handler.py:14-60`: becomes a tool table (name, schema, handler,
+  needs-master flag). `office_reload_clients` keeps its behaviour.
+- `routes.py`: `_world_tenant()` (credential tenant); `mcp_post` (`:246`)
+  passes the caller's key class; the `api/world*` routes; `GET settings`.
+- `plugin.py:34-44`: build the world store next to the looks and reload
+  stores, with the same refused-grant fallback.
+- `reducer.py`: an occupant gains `b` / `f` (`_admit` `:190`,
+  `_occupant_view` `:661`); `apply_runs` (`:281`) re-resolves; `_parent`
+  (`:353`) reads the lineage cache; new delta `relocate {occ, b, f}`;
+  `snapshot()` (`:673`) gains `world: {rev}`. The reducer takes the compiled
+  world as a plain argument and stays IO-free.
+- `hub.py`: `world_source`, the push twin, `world` on `status()`, reload and
+  rebase on a new version, the bounded ancestor lookup in `_poll` (`:295`),
+  `_flush` (`:256`) drops the compiled world.
+- `aw-app.json`: the tool names in `contributes.mcp.provides` (`:59-61`),
+  `google-re2`, the setting, the settings window and the two panels.
+- `frontend/world_and_rules.json` (new): the seed.
+  `frontend/catalogues/core.json` (new): the `core` catalogue. Both are read
+  by Python and by the browser, the `characters.json` arrangement
+  (`appearance.py:25`).
+- Untouched: `ap_client.py`, `answer.py`, `appearance.py`, `reload.py`,
+  `stress.py`, `viewer.py`. `broadcast.py` only in card 8.
 
-Kept from v1:
+Frontend:
 
-- **Normalized tables (building, floor, object, rule rows).** The invariants
-  are cross-row and the facade commits each `execute` separately. One document
-  with a revision gives atomic edits, trivial reorder and free history. With
-  objects this is more true, not less: an `office_apply` of 200 operations is
-  one row update.
-- **Layout in `config_schema`.** Not MCP-addressable, no CAS or history.
-- **Resolving rules in the browser.** JavaScript and Python regex differ, and
-  viewers on different tabs must agree.
-- **Rules per agent only.** Cannot express "this workflow runs here".
-- **Python `re` with a length cap.** A length cap does not bound backtracking.
-- **Hard floor capacity with overflow.** Placement would depend on arrival
-  order, which differs per worker.
-- **Storing layout in AP-MT.** It is presentation state of one app.
+- `frontend/layout.js` (new): the stack from a list of heights, the catalogue
+  loader, `expand(object)`, seat lists, the structure fetch. It and the two
+  JSON files must be added to `broadcast.STATIC` (`broadcast.py:142`) and to
+  the streamer's scoped key in the release that imports them.
+- `frontend/app.js`, one building from data:
+  - `LEVELS` (`:105`) becomes data; `TOP`, `LOBBY`, `ROOM_ORDER` (`:1743`),
+    `roomSlotsCache` (`:1745`) derive from it.
+  - Every use of `FH` becomes the floor's own height. `levelY` becomes a
+    running sum and stays continuous for a fractional index.
+  - **`layoutLevel` (`:556`) loses its `switch`.** Every floor draws its
+    objects through `expand`, which feeds `Batch.add` for boxes and four new
+    instanced meshes for the other solids. `deskUnit`, `sofa` and `plant` move
+    into `core.json` as parts.
+  - `LOUNGE_BLOCKS` (`:168`) is replaced by the roof's `idle` objects.
+  - `buildTower` (`:477`) becomes rebuildable: one parent group per building,
+    disposed and rebuilt on a new version. `buildFloors` (`:1526`) loses its
+    build-once guard.
+  - `layoutLive` (`:1763`) seats rule-placed occupants on their floor and
+    keeps the group algorithm for the rest.
+  - `?version=<rev>` draws a stored version, structure only.
+- Several buildings and the town (card 7): a `Building` object owns what are
+  module globals today (`LEVELS`, `TOP`, `levelY`, `LV`, `HX` / `HZ`), its
+  elevators, sign band and pit; the interior constants become offsets from the
+  footprint's edges; `at`; `town.objects`; `planTo` (`:777`) gains a
+  lobby-to-lobby street hop; camera, minimap (`:1369`) and floor panel get a
+  building selector.
+- `frontend/settings.html`, `frontend/settings.js`, `windows/settings.json`
+  (new): the settings card.
 
-## 11. Tests
+## 13. Rejected, and why
 
-- `space.py`: every validation rule of 3.5 with a failing fixture and its JSON
-  path; the section 3 example as the positive fixture; canonical form;
-  no-op write keeps the revision; first-write arm and CAS conflicts against
-  Postgres (two simultaneous first saves give one revision 1 and one conflict);
-  history prune and restore; a write to the live space bumps `gen` in the same
-  transaction, a write to a draft does not.
-- Wall mounting: a `wall_screen` at `z = -12.3` and at `-12.34` passes; at
-  `-12.0`, at `-12.4`, with `rot: 90`, or reaching `x < -15.5` fails with the
-  path of the offending field.
-- Races, against Postgres with two connections (the first holds the advisory
-  lock open, the second must block, then see the first one's commit):
-  edit of draft B against activation of B, in both orders, always ends with
-  the edited document at a generation later than any at which the old one was
-  visible; deletion of B against activation of B never leaves the pointer on
-  a missing space; two edits of one space give one revision and one conflict.
-- Consistent read: commit an edit between the hub's trigger read and
-  `read_live()`; the snapshot carries the new generation with the new
-  document, never the old generation with new placements. The same for the
-  structure route.
-- Idempotency: every upsert, delete, create and activate sent twice returns
-  `changed: false` the second time at the same revision.
-- `office_apply`: all-or-nothing, failing index reported, one revision.
-- `dry_run`: same answer as the real call, store untouched, no status frame.
-- `placement.py`: v1's list (first match, AND, unknown lineage, disabled rules,
-  fallback modes, a catastrophic pattern in linear time, glob-only without RE2).
-- Isolation: the list in section 9.
-- Hub: a write on one worker changes `status.layout` on another within one
-  tick; a new generation produces exactly one snapshot; a draft write produces
-  no frame.
-- Reducer: `relocate` emitted exactly when placement changes; two active runs
-  of one session on different floors, finishing the newer one relocates to the
-  older run's floor; a fetched ancestor creates no occupant.
-- Frontend, pure (`node`, the `tests/test_frontend_stack.py` technique):
-  `makeStack` with equal heights equals today's numbers; with mixed heights it
-  is monotonic, continuous, and its inverse round-trips; `expand` for every
-  catalogue type at the four rotations stays inside its declared footprint.
-- **Tower fixture (new, the regression gate for card 4)**: before the
-  refactor, record the box list a recording `Batch` receives for today's tower
-  (the `tests/js/capture_golden.mjs` technique). After, the default space must
-  produce the same list.
-- Catalogue: the Python validator and the browser loader read the same file;
-  a type present in one and unknown to the other fails a test.
-- MCP: `tools/list` schema for every tool, a live check that the gateway lists
-  them after install, scoped key refused, `layout_mcp_writes` off refuses
-  writes.
+New in v3:
 
-## 12. What this makes harder later
+- **Storing the world in AP-MT, as a tenant-level document.** Runner-up for
+  decision 1. It is the only design where two workspaces of a tenant see one
+  world, and AP-MT already owns the tenant boundary. Rejected now because the
+  owner described one workspace building the town, because it adds a table, an
+  API and a deploy to another repo before anything is visible, and because the
+  live signal would need a second poll. I would switch when a second workspace
+  of the same tenant needs to show the same town.
+- **Keeping drafts (v2's spaces and activation).** Runner-up for decision 7.
+  A draft lets an agent build and look before anyone sees it. Rejected because
+  the owner chose live edits with saved versions, and drafts were where v2's
+  races lived (pointer, generation, activation against edit). Dry run, the text
+  preview, one-version batches and one-call restore cover the need. I would
+  bring drafts back if live edits disturb viewers in practice.
+- **Keeping code-drawn presets next to data floors (v2).** Answers 2 and 3
+  rule it out: a tower that is partly code cannot be "built by specification".
+- **Themes that fill a new floor.** Answer 3. A template copied at write time
+  gives the same convenience and leaves the file explicit.
+- **A richer shape language** (arbitrary meshes, glTF uploads, CSG, textures,
+  images, per-part animation, parametric expressions). Each needs its own
+  validator and its own cost model, and each is a way to put something
+  unbounded or external into every viewer's browser. Six scaled solids, a
+  colour, two named effects and short text reproduce today's tower and keep
+  cost countable. I would add a primitive or a named effect before opening the
+  format.
+- **Types that contain types.** Nesting makes cost and bounds recursive. A
+  template covers "a group of things".
+- **Limits in the file.** A document that can raise its own caps has no caps.
+  Defaults are in the file; caps are in code.
+- **Overlap as an error (v2).** With free-form pieces it would refuse normal
+  compositions, and nothing collides with furniture anyway.
+- **The world as a file on disk that the app watches.** It reads well ("a
+  json file") but the app runs in several worker processes, a file has no
+  compare-and-swap and no history, and the host tree has been reverted under
+  the app before. The file is the format; Postgres is the store.
+- **The world in `config_schema`.** No history, not addressable over MCP, and
+  an install pass has reverted a fresh config save before.
+- **A full editor in the settings card or in the scene.** Answer 6 asks for a
+  simple thing.
+- **Keeping every version forever.** One megabyte per version with no ceiling
+  is a disk incident waiting for a busy agent. Pinning keeps the ones that
+  matter.
 
-- **Town (Office v2 Phase 4).** "Space" is now the thing a workspace owns, and
-  "building" is something defined inside it. Phase 4 has to show one space per
-  workspace side by side, and its per-viewer filter must stay keyed on the
-  run's workspace, never on the building.
-- **The footprint is baked into stored documents.** Object coordinates are
-  absolute in a 44 x 26 floor. A later configurable footprint needs a document
-  upgrade or a per-floor origin rule.
-- **Preset floors stay code.** Their furniture cannot be moved or removed one
-  piece at a time, and additions are not checked against it. Every new
-  built-in theme is a code change, not a configuration change.
-- **The catalogue is an API.** Stored documents name its types and properties.
-  A type can gain properties; it cannot lose or rename one without an upgrade
-  step in the tolerant reader.
-- **One document, one writer at a time.** Two agents editing the same space
-  conflict at document level and one must retry. Fine for a few agents.
-- **Placement is per session and context dependent** (v1): the same agent can
-  be on two floors at once.
+Kept from v2 and v1:
+
+- **Normalized tables** (building, floor, object, rule rows): the invariants
+  are cross-row; one document gives atomic edits and free history.
+- **The structure inside every snapshot:** too large; the looks pattern
+  already solved it.
+- **Telling clients to reload the page** on a change.
+- **Idempotency keys:** caller-chosen ids plus "no change writes nothing" give
+  the same safety.
+- **YAML.**
+- **Resolving rules in the browser. Rules per agent only. Python `re` with a
+  length cap. Hard floor capacity with overflow. Server-rendered preview
+  images. Per-object permissions.**
+
+## 14. Tests
+
+- **Seed proof** (section 6): the recorded box list of today's tower equals
+  the expansion of the seed; seat, spot and lounge positions equal in order.
+- `world.py`: every error of 5.8 with a failing fixture and its JSON path;
+  the section 5 example and the seed as positive fixtures; canonical form;
+  a no-change write keeps the version.
+- `shapes.py`: bounding box of every primitive at several rotations; a wall
+  screen at `z = -12.3` passes and one through the back wall fails; cost
+  counts; every cap refused one step past its value.
+- **Two expansions agree.** One shared fixture file of objects; the Python
+  expansion and the browser expansion (run in `node`) give the same primitives
+  and the same bounding boxes.
+- Store, against Postgres: two first writes at once give one version 1 and one
+  conflict; two writes without `expected_rev` both land, in order; a stale
+  `expected_rev` is refused; restore writes a new version; pruning keeps 200
+  unpinned and every pinned one; the row and its version row are written
+  together or not at all.
+- Idempotency: every upsert, delete and restore sent twice returns
+  `changed: false` the second time.
+- `office_apply`: all or nothing, failing index reported, one version.
+- `dry_run`: same answer, store untouched, no status frame.
+- Templates: a floor created from a template stores the copied objects; a
+  later change to the template does not change the floor.
+- `placement.py`: v2's list, plus `workspace` (match, no match, a run with no
+  workspace never matches) and building-only `place`.
+- Isolation: the list in section 11.
+- Hub: a write on one worker changes `status.world` on another within one
+  tick; a new version produces exactly one snapshot.
+- Reducer: `relocate` exactly when placement changes; a fetched ancestor
+  creates no occupant.
+- Frontend, pure (`node`): the stack with equal heights equals today's
+  numbers; with mixed heights it is monotonic, continuous and its inverse
+  round-trips.
+- Frontend, live: repeated rebuilds do not grow GPU memory; a burst of 60
+  versions ends on the newest with no more than a handful of rebuilds; frame
+  rate at the caps on the low-quality path.
+- Settings card: upload an invalid file shows the error paths and stores
+  nothing; apply, restore and pin work with a write role and are refused
+  without one; no CSRF token, no write.
+- MCP: `tools/list` schema for every tool; the gateway lists them after
+  install; a scoped key is refused; `layout_mcp_writes` off refuses writes.
+
+## 15. What this makes harder later
+
+- **One host workspace per tenant.** A second Office in the same tenant has a
+  second world. Fixing that later means moving the store into AP-MT (the
+  runner-up) and migrating the rows.
+- **A per-viewer workspace filter** (the old Phase 4 promise) is now a filter
+  over occupants of a shared town, and building names are tenant-wide text
+  that such a filter cannot hide.
+- **The catalogue is an API.** Stored worlds name `core` types and their
+  params. A type can gain a param; it cannot lose or rename one without an
+  upgrade step in the tolerant reader. The same holds for primitive fields.
+- **Every app release can move the seed.** Tenants that never edited follow
+  it; tenants that edited do not. A fix to the default tower does not reach an
+  edited world.
+- **Two expansions** (Python for validation and cost, JavaScript for drawing)
+  must stay equal. The shared fixture is the guard; it has to grow with every
+  new primitive.
+- **Coordinates are absolute in the floor.** A footprint change moves the
+  keep-out zones, and objects that were valid can become invalid. The write
+  that changes a footprint is validated as a whole and refused if so.
+- **Live edits are visible at once.** A wrong edit is on screen until someone
+  restores. There is no "prepare, then publish".
 - **Seat order is document order.** Reordering desks moves people.
-- **Several spaces means several histories** and 8 x 256 KB x 51 revisions as
-  the worst case per workspace in Postgres (about 100 MB). The limits are the
-  budget; raising one raises this.
-- **A native dependency** (`google-re2`) enters a Tier-1 app (v1).
-- **`IDLE_CAP = 88`** (`reducer.py:46`) is "the roof's fixed seats". With
-  several roofs it becomes a per-building number (v1).
+- **Placement is per session and context dependent**: the same agent can be on
+  two floors at once.
+- **Storage:** up to 250 versions of up to 1 MB per tenant in the host
+  workspace's Postgres (250 MB worst case, a few megabytes in practice).
+- **A native dependency** (`google-re2`) enters an in-process app.
+- **`IDLE_CAP = 88`** is a ceiling shared by all buildings.
 
-## 13. Risks for the Coders
+## 16. Risks for the Coders
 
-- **Tenant.** Layout calls must take the tenant from the credential on each
-  call. Copying `_reload_clients` (`routes.py:231`) as is would copy its
-  `hub.tenant` shortcut.
+- **Tenant.** World calls take the tenant from the credential on each call.
+  Copying `_reload_clients` (`routes.py:231`) copies its `hub.tenant`
+  shortcut.
+- **The key is the tenant alone.** The looks and reload stores next door use
+  `(tenant, workspace)`; do not copy their key.
+- **`workspace` must not leak.** It is kept by `sanitize.run()` for matching.
+  `_occupant_view` (`reducer.py:661`) and every delta are allowlists; keep it
+  out of them and test for its absence.
 - **The MCP gate is per tool.** The route-level `has_key` (`routes.py:256`)
-  admits scoped keys. Do not widen it and do not rely on it for layout tools.
-- **One locked transaction per mutation** (section 4): the advisory lock
-  first, then the pointer read, then the writes, all in one
-  `ctx.db.session` transaction. A `gen` bumped in a second call can be lost,
-  and a pointer read before the lock is stale. Either way viewers never hear
-  of a change. Declare the three tables as schema-less Core tables so the
-  engine's schema translation applies; raw `text()` SQL bypasses it.
-- **Read the document and its generation in one statement** (section 5). Two
-  reads can straddle a commit and label new placements with an old
-  generation.
-- **`ctx.db.create` cannot express a foreign key to another app table.**
-  Integrity lives in the validator.
-- **`FH` is everywhere and some uses are not floor heights.** `i * FH` appears
-  in camera and click math; each of the 24 lines needs a decision, and
-  `lvlOfY` (`app.js:127`) must stay the exact inverse of `levelY` or clicking a
-  floor picks the wrong one.
-- **Lifts move in level-index units** (`app.js:799`): with mixed heights a car
-  visibly speeds up through a tall floor. Convert the speed to world units.
-- **Rebuilding leaks.** `buildTower` allocates materials, textures
-  (`neonTex`) and instanced meshes and never disposes them because it runs
-  once. A rebuild must dispose them or every layout edit leaks GPU memory.
-  `matCache` (`app.js:272`) grows with every new colour an object brings.
-- **`roomSlotsCache` and `LIVE.desks` are computed once** (`app.js:1745`,
-  `:1800`). They must be dropped on a rebuild, and occupants re-seated.
-- **A held snapshot.** The tab must not apply a snapshot whose `gen` it has not
-  drawn; applying it against the old floors puts people on floors that no
-  longer exist.
-- **New frontend files** must be added to `broadcast.STATIC`
-  (`broadcast.py:142`) and to the streamer's scoped key before the release
-  that imports them (the `dj.js` trap, `docs/the-aw-office.md:214`).
-- **An idle hub does not poll**, so a layout written while nobody watches is
-  loaded when the next viewer arrives. `office_list_placements` and
-  `office_preview` must say `live: false` rather than show a stale picture.
+  admits scoped keys.
+- **One locked transaction per change** (section 7). A version row written in
+  a second call can be lost.
+- **`near()` and the demo cast** (`app.js:559-560`): today a desk is skipped
+  when a cast member's home is close. The recorded fixture must be taken with
+  the cast in place and the seed must reproduce the result, or the demo and
+  the live tower differ by a few desks.
+- **`FH` is everywhere and some uses are not floor heights** (camera and click
+  math). `lvlOfY` (`app.js:127`) must stay the exact inverse of `levelY`.
+- **Lifts move in level-index units** (`app.js:799`): convert the speed to
+  world units or a car speeds up through a tall floor.
+- **Rebuilding leaks.** `buildTower` never disposes materials, textures or
+  instanced meshes because it runs once. `matCache` (`app.js:272`) grows with
+  every colour; with agent-chosen colours it must be scoped to a build and
+  cleared.
+- **Special materials are draw calls.** Count them the way `Batch` does
+  (`app.js:285`): plain colours merge, everything else does not. A validator
+  that counts differently from the renderer makes the cap meaningless.
+- **`rt.scrMat` and `W.poolMat` are shared objects** that the frame loop
+  animates. `fx` must map onto those same shared materials, not create one per
+  part.
+- **A held snapshot.** The tab must not apply a snapshot whose version it has
+  not drawn.
+- **New frontend files** go into `broadcast.STATIC` and the streamer's scoped
+  key before the release that imports them (the `dj.js` trap,
+  `docs/the-aw-office.md:214`).
+- **An idle hub does not poll**, so a world written while nobody watches is
+  loaded when the next viewer arrives. Tools that describe the present must
+  say `live: false`.
 - **`mcp.json` is rewritten only when its entry changes**
-  (`self_register.py:39`). New tools need no new entry, but the gateway must
-  rescan `tools/list`. "The tools appear through the gateway" is an acceptance
-  check.
-- **The parent run can be outside the 100-row window** (v1): use the bounded
-  ancestor lookup and never guess a caller.
+  (`self_register.py:39`). "The tools appear through the gateway" is an
+  acceptance check.
+- **The settings page is an iframe:** no modals, and it needs its own
+  `body { padding: 12px }`.
+- **A settings window may replace the gear's form.** Whether a window panel
+  and a schema panel show side by side is not verified (section 18); `tower_name`
+  and `layout_mcp_writes` must stay reachable either way.
 
-## 14. Implementation cards (proposed, none created)
+## 17. Implementation cards (for the Product Owner to create)
 
-In delivery order. Each depends on the one before unless noted.
+Design only so far; none of these exist. Order is dependency order. Each card
+ships on its own and leaves the Office working. All are in
+`aw-app-the-aw-office`.
 
-1. **Space store, validator and catalogue.** `space.py`, `object_types.json`,
-   `preview.py`, the three tables, `default_space()`. No visual change, no
-   route. Acceptance: the section 11 tests for these modules; an install with
-   nothing stored reports the default space at revision 0; two-tenant isolation.
-2. **MCP surface for structure.** The tool table in `mcp/handler.py`, the
-   per-tool gate, the credential tenant, `layout_mcp_writes`, every tool of 8.2
-   except the three rule tools, `office_list_placements` and
-   `office_explain_placement`; `GET api/layout/structure` and `GET api/layout`.
+1. **World spec core: file format, validator, seed, versions.**
+   `world.py`, `shapes.py`, `preview.py`, `core.json`, `world_and_rules.json`,
+   the two tables, the caps, the cost count. No route, no visible change.
+   Depends on: nothing.
+   Acceptance: the seed proof of section 6 passes (today's recorded box list
+   equals the expanded seed, seats in order); every error of 5.8 has a failing
+   fixture; the store tests of section 14 pass against Postgres; two-tenant
+   isolation on the store; an install with nothing stored reports the seed at
+   version 0.
+2. **MCP tools and read routes for the world.**
+   The tool table, the per-tool gate, the credential tenant,
+   `layout_mcp_writes`, every tool of 10.2 except the three rule tools,
+   `office_list_placements` and `office_explain_placement`; `GET api/world`,
+   `GET api/world/versions`; a skill telling agents how to build a world.
+   Depends on: 1. Parallel with 3.
    Acceptance: tools listed and callable through the gateway on the live
-   workspace; scoped key refused; a draft space created, a floor of height 9.6
-   with objects added, validated, previewed and activated over MCP; every write
-   repeated returns `changed: false`.
-3. **Live signal.** `layout_source`, `status.layout`, snapshot
-   `layout: {space, gen}`, version 3. Acceptance: a write on one worker changes
-   the status frame on another within one tick; a draft write sends nothing.
-   Independent of card 2's tools once card 1 is in.
-4. **Data-driven floors, heights and objects in the tower (frontend step A).**
-   `layout.js`, the tower fixture, rebuild in place, `?space=`. Acceptance: the
-   default space draws today's tower (fixture identical); a floor's height
-   changed over MCP shows live without a page reload; a `custom` floor shows
-   exactly its objects and agents sit at its desks; add, rename, reorder and
-   remove a floor live; repeated edits do not grow GPU memory.
-5. **Placement rules.** `placement.py`, RE2, the rule tools,
-   `office_explain_placement`, `office_list_placements`, reducer `b` / `f` and
-   `relocate`, the ancestor lookup, `layoutLive` seating by floor. Acceptance:
-   a rule moves a running agent to the named floor; first match wins; the
-   section 11 reducer and lineage tests. Can start after card 3; needs card 4
-   to be visible.
-6. **Several buildings (frontend step B).** Building refactor, street, walking
-   between lobbies, building selector, camera. Acceptance: two buildings with
-   different floor counts and heights, an agent placed in each, frame rate
-   within the current budget on the low-quality path. The expensive card; a
-   UX-Proto pass on the street and the selector first is recommended, and its
-   size is a Product Owner conversation.
-7. **(Optional) in-office editor**, with the REST write twin. Only if question
-   6 says yes.
+   workspace; a scoped key refused; over MCP, an empty floor of height 9.6 is
+   added, furnished from a template and with one inline shape, a custom
+   catalogue type is defined and placed, the version is named, an older version
+   is restored; every write repeated returns `changed: false`; a write past a
+   cap is refused with `limit`.
+3. **Live signal and structure route.**
+   `world_source`, `status.world`, snapshot `world: {rev}`, version 3,
+   `GET api/world/structure`.
+   Depends on: 1. Parallel with 2.
+   Acceptance: a write on one worker changes the status frame on another
+   within one tick; the structure never contains `rules`; an old tab reloads
+   once.
+4. **Draw the world from the file (one building).**
+   `layout.js`, the five primitives beside `box`, `fx`, the `switch` removed
+   from `layoutLevel`, per-floor heights, the lounge from `idle` objects,
+   rebuild in place, `?version=`, the camera range from the building height.
+   Depends on: 3. Parallel with 2, 5 and 6. Its live checks need 2 merged.
+   Acceptance: with nothing stored the tower is today's (the fixture is equal
+   and a screenshot comparison agrees); a floor height changed over MCP shows
+   without a page reload; an empty floor is empty and agents stand; a floor
+   shows exactly its objects and agents sit at its seats; a burst of 60 edits
+   settles on the newest; repeated edits do not grow GPU memory; frame rate
+   holds at the caps on the low-quality path, or the caps are lowered in this
+   card.
+5. **Settings card.**
+   The settings window and panels, `settings.html`, `settings.js`, the REST
+   write routes.
+   Depends on: 2. Parallel with 4 and 6.
+   Acceptance: from the workspace settings page a member with a write role
+   downloads the file, uploads an edited one, sees validation errors with
+   paths for a broken one, applies a good one, names a version, views and
+   restores an older one, and resets to the built-in tower; a member without
+   the role can read and cannot write; `tower_name` and `layout_mcp_writes`
+   are still reachable.
+6. **Placement rules across the tenant's workspaces.**
+   `placement.py`, RE2, the rule tools, `office_explain_placement`,
+   `office_list_placements`, `sanitize.run` keeps `workspace`, the `workspace`
+   matcher, building-only `place`, reducer `b` / `f` and `relocate`, the
+   ancestor lookup, seating by floor.
+   Depends on: 3. Parallel with 4 and 5. Visible once 4 is merged.
+   Acceptance: a rule moves a running agent to the named floor; a `workspace`
+   rule moves runs that executed on workspace `fredericowu` and leaves runs of
+   workspace `aw` where they were, on the live tenant; first match wins;
+   `workspace` appears in no snapshot or delta; the section 14 reducer and
+   lineage tests.
+7. **Several buildings and the town.**
+   The `Building` refactor, `at`, `footprint`, `town.objects`, `scene: plain`,
+   the street hop, the building selector, the camera.
+   Depends on: 4. Building-level rules need 6.
+   Acceptance: two buildings with different floor counts, heights and
+   footprints; an agent placed in each by a rule; an agent walks between
+   lobbies; frame rate within the current budget on the low-quality path.
+   The expensive card. A UX-Proto pass on the street and the selector first is
+   recommended, and its size is a Product Owner conversation.
+8. **Broadcast page draws the tenant's world, with no text.**
+   A text-free structure for `broadcast.py`, the new files in its static list
+   and scoped key.
+   Depends on: 4. Parallel with 5, 6 and 7.
+   Acceptance: the OBS page shows the same buildings and furniture as the
+   Office; its payload contains no name, label, id or `text` part; `/state`
+   keeps its closed schema.
 
-Compared with v1 the order changed: structure (heights and objects) now comes
-before rules, because that is what this ask is about and it is useful without
-any rule. After card 4 an agent can build and furnish floors in one tower.
+What can run at the same time: after 1, cards 2 and 3 together. After 3,
+cards 4 and 6 together, and 5 as soon as 2 is in. Cards 7 and 8 after 4.
 
-## 15. Open questions for Frederico
+Also for the Product Owner, not a card of this design: Office v2 Phase 4
+(card `42f5bf3b-9510-810f-98ff-d2c4065e5fb3`) rests on "building = workspace"
+and a per-viewer filter. Section 4.4 explains why it needs to be rewritten or
+closed.
 
-Each has a recommended answer. Question 1 is still the one that shapes the
-rest.
+## 18. Not verified
 
-1. **Building vs the approved Town model.** Office v2 says each workspace is a
-   building. Here a building is something you define, inside a space.
-   **Recommended:** a workspace owns a *space* holding the buildings it defines,
-   and Town (Phase 4) later shows one space per workspace, side by side.
-   Alternative: keep building = workspace and let rules carry a `workspace`
-   matcher. Which one?
-2. **What is a "space"?** You said agents could create spaces. I read it as the
-   whole site: the place that holds buildings. **Recommended:** yes, and a
-   workspace can keep several (one live, the rest drafts to prepare and
-   preview). Alternative reading: a space is a room or zone inside a floor. If
-   you meant that, it becomes a new object type (`zone`) and spaces as drafts
-   get another name.
-3. **Preset or empty by default.** When an agent adds a floor without listing
-   objects, should it come furnished by its theme? **Recommended:** yes
-   (`preset`), and the agent says `custom` when it wants an empty floor to
-   build on.
-4. **How much freedom for objects.** **Recommended:** a fixed catalogue of 15
-   types plus a generic coloured `box`, four rotations, sizes inside limits.
-   Alternative: let agents define new shapes. More freedom, less consistency,
-   a much larger build.
-5. **Floor height limits.** **Recommended:** 4.8 to 12.8 per floor (today is
-   6.4), 120 per building. Do you want taller atriums than twice today's floor?
-6. **Who edits.** **Recommended:** MCP only for now (agents, and you through an
-   agent), with a setting to switch agent edits off. Alternative: also an
-   editor inside the Office (card 7).
-7. **Glob, regex or both** for rules. **Recommended:** both, glob as the
-   default form. OK to add the RE2 dependency?
-8. **Per-building looks.** **Recommended for now:** one art style, different
-   names, colours, heights and furniture. Alternative: distinct building styles.
-9. **"Agents to agents".** Read as caller to callee: "when X calls Y, Y works
-   on floor F". **Recommended:** that meaning, and a rule moves only the callee.
-10. **May any agent restructure the live Office?** Every agent reaches MCP with
-    the same workspace key, so I cannot tell them apart. **Recommended:** yes,
-    protected by history (50 undo steps per space), drafts and the off switch.
-    Alternative: agents may only edit drafts and a person activates.
-11. **Does a session move between runs?** **Recommended:** yes, the avatar
-    walks to the new floor when its next run matches a different rule.
-12. **Custom layout on the public broadcast (OBS) page.** Today that page can
-    only receive numbers, by design, so it would keep showing the built-in
-    tower. **Recommended:** later, send it the structure without any text
-    (heights, object types, positions, colours), which keeps it leak-proof.
-13. **Named desks.** Should a desk be reservable for an agent ("the architect's
-    desk")? **Recommended:** not in the first version; rules choose the floor
-    and seats fill in order. It is a small addition later (`props.for`).
-14. **Unmatched agents.** **Recommended:** today's automatic group layout in
-    the first building. Alternative: one "unassigned" floor.
-15. **Floor capacity.** **Recommended:** display only (it defaults to the
-    number of desks). Alternative: a hard limit with overflow.
-16. **Match on display name as well as slug?** **Recommended:** slug only.
-
-Not verified: that `google-re2` installs on every target image; frame rate with
-more than one building; whether the gateway forwards anything that identifies
-the calling agent (assumed not, which is why `actor` is a label); that the
-gateway refreshes `tools/list` without a restart when an already-registered
-server gains tools.
+- That the seed can reproduce the tower exactly. The reading of `layoutLevel`
+  says yes; the proof is card 1's first test and it may add `core` types.
+- The caps in 5.8. They are sized from today's tower, not measured.
+- Where the inner face of the back wall is, to the decimal (5.8 rule 5).
+- That a schema panel and a window panel show together in the settings page.
+- That `google-re2` installs on every target image.
+- Frame rate with more than one building.
+- Whether the gateway forwards anything that identifies the calling agent
+  (assumed not, which is why `actor` is a label).
+- That the gateway refreshes `tools/list` without a restart when an
+  already-registered server gains tools.
+- That every run the Office shows carries a workspace. `Run.workspace` is null
+  for older runs and for runs with no override (`models.py:735-741`); such a
+  run matches no `workspace` rule, by design.
