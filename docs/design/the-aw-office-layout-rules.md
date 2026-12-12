@@ -87,9 +87,25 @@ Two tables, created idempotently in a `DbLayoutStore.__init__` the same way
 | `app__the-aw-office__layout_history` | `tenant`, `workspace`, `rev`, `doc`, `op TEXT`, `updated_by`, `updated_at` | `(tenant, workspace, rev)` |
 
 Write = one data-modifying CTE through `ctx.db.execute_multi` (the technique at
-`appearance.py:315`): `UPDATE layout ... WHERE rev = :expected RETURNING`, chained
-with the history insert and a prune to the newest 50 revisions. Zero rows
-updated means the caller lost the race and gets the current revision back.
+`appearance.py:315`), chained with the history insert and a prune to the newest
+50 revisions. Zero rows written means the caller lost the race and gets the
+current revision back.
+
+A workspace that has never been edited has **no row**: the default layout is
+synthesized and reported as revision 0. The write therefore has two arms in the
+same statement, selected by `expected_rev`:
+
+- `expected_rev = 0` (first write): `INSERT ... SELECT ... WHERE :expected = 0
+  ON CONFLICT (tenant, workspace) DO NOTHING RETURNING rev`, storing revision 1.
+  The primary key makes this atomic: of two simultaneous first saves one inserts
+  revision 1 and the other returns zero rows, which is a conflict.
+- `expected_rev >= 1`: `UPDATE ... SET rev = rev + 1 WHERE rev = :expected
+  RETURNING rev`.
+
+`expected_rev = 0` against an existing row, and `expected_rev >= 1` against a
+missing row, both write nothing and report a conflict. An unconditional upsert
+(the appearance store's `ON CONFLICT DO UPDATE`, `appearance.py:264-268`) is not
+usable here because it would overwrite a concurrent first save.
 
 Document (`v: 1`):
 
@@ -102,7 +118,15 @@ Document (`v: 1`):
        {"id": "b1", "code": "B1", "name": "Garage & Server Vault", "kind": "basement", "theme": "vault"},
        {"id": "l",  "code": "L",  "name": "Lobby", "kind": "lobby", "theme": "lobby"},
        {"id": "2",  "code": "2",  "name": "Dev Floor", "kind": "office", "theme": "dev", "capacity": null},
+       {"id": "3",  "code": "3",  "name": "Coders", "kind": "office", "theme": "lab"},
+       {"id": "5",  "code": "5",  "name": "Kanban Motion", "kind": "office", "theme": "ops"},
        {"id": "rf", "code": "RF", "name": "Rooftop Lounge", "kind": "roof", "theme": "roof"}
+     ]},
+    {"id": "annex", "name": "Annex", "style": "sunset",
+     "floors": [
+       {"id": "l",  "code": "L",  "name": "Lobby", "kind": "lobby", "theme": "lobby"},
+       {"id": "2",  "code": "2",  "name": "AW Floor", "kind": "office", "theme": "ops"},
+       {"id": "rf", "code": "RF", "name": "Rooftop", "kind": "roof", "theme": "roof"}
      ]}
   ],
   "rules": [
@@ -119,6 +143,9 @@ Document (`v: 1`):
   "fallback": {"mode": "auto"}
 }
 ```
+
+This example passes the strict validator (every rule target is a declared
+`office` floor) and is the validator's positive fixture.
 
 - **Order is array order.** Buildings left to right on the street, floors bottom
   to top, rules first to last. "Reorder" is a permutation of an array, which is
@@ -172,13 +199,31 @@ case sensitive.
 
 - **Deciding run**: the occupant's most recently started active run. With no
   active run, the placement it already has stays.
-- **Re-evaluated** when a run starts for that session, when a parent run that
-  was unknown becomes known, when the roster changes the agent's group, and
-  when the layout revision changes. Never on a timer.
+- **Re-evaluated** when the session's set of active runs changes: a run starts,
+  or a run ends while another is still active (the deciding run can end first,
+  and the older run then becomes the deciding run; `apply_runs` handles the
+  end transition at `reducer.py:336-340`). Also when a parent run that was
+  unknown becomes known, when the roster changes the agent's group, and when
+  the layout revision changes. Never on a timer.
 - **Unknown context does not match.** A rule with `workflow` or `caller` cannot
   match an occupant whose lineage is not known; evaluation continues down the
   list. A resumed session has no `parent_run_id` (AP-MT `executor.py:1418`), so
   it keeps the placement of the run that had one.
+- **Missing ancestors are fetched, with a bound.** A deciding run can name a
+  `parent_run_id` the reducer has never seen: the poll reads the newest 100
+  runs plus the running ones (`hub.py:280-282`), and its per-id lookups only
+  cover runs it already tracks as active (`hub.py:286-298`). A finished parent
+  older than that window never arrives on its own, so the hub looks it up:
+  `GET /api/runs/{id}?summary=true` (the call already made at `hub.py:290`),
+  through the same tenant-bound client, for ancestors of deciding runs only,
+  at most 10 lookups per poll, continuing up the chain on later polls to the
+  16-hop limit. The result goes into a lineage-only cache (id, agent, kind,
+  `parent_run_id`; capped at 2,000 entries, dropped on tenant flush) that
+  `_parent()` consults after `self.runs`. It must **not** go through
+  `apply_runs`, which would admit an occupant and emit start and end events
+  for a run nobody should see walk in (`reducer.py:333-334`). A 404 or a
+  refused lookup is remembered as "unknown" and not retried; the occupant
+  then stays on whatever the rest of the list gives it.
 - **First match wins.** No scoring, no specificity. A rule shadowed by an
   earlier one is not an error; the dry-run shows it.
 - **Fallback** when nothing matches: `{"mode": "auto"}` is today's group layout
@@ -206,7 +251,9 @@ Backend (`the_aw_office_app/`):
 - `plugin.py:31-36`: build the layout store next to the looks store, pass it to
   `build_routes`, call the MCP self-register.
 - `reducer.py`: an occupant gains `b` / `f` (`_admit` `:190`, `_occupant_view`
-  `:661`); `apply_runs` (`:281`) re-resolves on run start; new delta
+  `:661`); `apply_runs` (`:281`) re-resolves on run start and on run end while
+  another run of the session is active; `_parent` (`:353`) also reads the
+  lineage cache; new delta
   `relocate {occ, b, f}`; `snapshot()` (`:673`) gains `layout` (buildings and
   floors only, never the rules). The reducer takes the compiled layout as a
   plain argument and stays IO-free.
@@ -214,7 +261,8 @@ Backend (`the_aw_office_app/`):
   revision: reload, re-resolve every occupant, `reducer.rebase()` (`:626`) and
   send a fresh snapshot (the same path a roster change uses). `status()`
   (`:149`) gains `layout_rev`. The tenant flush (`_flush`, `:230`) also drops
-  the compiled layout.
+  the compiled layout. `_poll` (`:268`) gains the bounded ancestor lookup
+  described in section 5.
 - `routes.py`: `GET api/layout`, `PUT api/layout` (whole document, `expected_rev`),
   `POST api/layout/dry-run`, `GET api/placements`, and `POST mcp`.
 - `mcp/` (new): `http_handler.py`, `self_register.py`, copied from
@@ -295,12 +343,23 @@ gateway presents for every app, and refuses scoped keys, so the streamer's
   disabled rules, fallback modes, a catastrophic pattern returning in linear
   time, glob-only mode when `re2` is absent.
 - `layout.py`: strict write and tolerant read, every invariant, CAS conflict,
-  history prune, restore.
+  history prune, restore. The section 4 example document is the positive
+  fixture. First write: `expected_rev = 0` with no row stores revision 1; two
+  simultaneous first saves give one revision 1 and one conflict (run against
+  Postgres, not only the memory store); `expected_rev >= 1` with no row and
+  `expected_rev = 0` with a row both conflict.
 - Isolation: two tenants on `MemoryLayoutStore`, a write under A invisible under
   B; hub tenant flip swaps the layout; an MCP write with no credential stores
   nothing.
 - Reducer: `relocate` emitted exactly when placement changes; snapshot with no
-  stored layout is byte-identical to today's apart from the added keys.
+  stored layout is byte-identical to today's apart from the added keys. Two
+  active runs of one session on different floors: finishing the newer one
+  while the older stays active relocates the occupant to the older run's
+  floor.
+- Lineage: a running child whose parent is in neither polling list gets its
+  `workflow` / `caller` rule after the bounded lookup; the fetched parent
+  creates no occupant and no start or end event; a 404 parent is not retried
+  and the child falls through to later rules; the per-poll budget holds.
 - Frontend: `tests/js/fixtures/golden_legacy.json` must still pass under the
   default layout (the regression gate for steps A and B); `makeStack` tests for
   other floor counts.
@@ -357,8 +416,10 @@ gateway presents for every app, and refuses scoped keys, so the streamer's
 ## 12. Risks for the Coders
 
 - `hub.tenant` is empty until the hub has polled. MCP writes must not use it.
-- The parent run can be outside the 100-row run window when the child arrives.
-  Re-resolve when it shows up, and never guess a caller.
+- The parent run can be outside the 100-row run window when the child arrives,
+  and a finished parent never shows up on its own. Use the bounded ancestor
+  lookup (section 5), keep fetched ancestors out of `apply_runs`, and never
+  guess a caller.
 - `ctx.db.create` cannot express a foreign key to another app table (it only
   qualifies the table being created). Integrity lives in the document validator.
 - `app.js` is one 2,277-line module of globals. Step B is a refactor of every
