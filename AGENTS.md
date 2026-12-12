@@ -235,6 +235,21 @@ Conventions:
 - If you create a new convention, document it in
   `native-skills/aw-workspace/SKILL.md` so the next agent finds it.
 
+## Where docs and designs go
+
+`docs/` holds **only documentation about this repo itself**: standards,
+runbooks and the CLI reference. Nothing else.
+
+- **Designs, analyses, proposals, architecture write-ups** go into a
+  **presentation** (`create_presentation`, then `attach_kanban_presentation`
+  to the card) plus a Kanban card comment. **Never** as files in the repo,
+  and never under `docs/design/`.
+- `docs/design/` is gitignored and untracked on purpose. Never `git add -f`
+  an ignored path to get around it.
+- Per-repo documentation (README, ADR, module docs) stays in the repo it
+  describes, not in `aw-workspace/docs/`.
+- `src/tests/unit/test_docs_design_untracked.py` guards this.
+
 ## Dev Team: PR-first on this repo
 
 `fredericowu/aw-workspace`'s `master` carries an **active** GitHub ruleset
