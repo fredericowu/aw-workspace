@@ -499,24 +499,38 @@ Errors:
    declare; a `$param` the type does not declare; a `template` that does not
    exist; `core/dj_booth` off a roof or twice.
 5. **Volume.** The object's bounding box (its parts, scaled, rotated and
-   placed) must lie inside the room: `|x| <= w/2 - 0.5`, `z` from the inner
-   face of the back wall to the front edge, base at or above the slab, top at
-   least 0.8 under the ceiling. This single check replaces v2's wall mounting
-   rule: today's wall screens (`z = -12.3`, 0.2 deep, `app.js:597`, `:609`)
-   must pass it, which is a test.
-6. **Keep-out zones.** Nothing solid in the elevator core and its lobby (the
-   west 6.5 units of the floor; `x < -15.5` on today's footprint, `app.js:102`)
-   or in the front aisle (the front 3.6 units; `z > 9.4` today), because every
-   route crosses them (`planTo`, `app.js:777`). `core/spot` and `core/huddle`
-   may stand in the aisle, as today's spots do.
+   placed) must lie inside the room shell, limits included:
+   - on a `lobby`, `office` or `basement` floor: inside the footprint
+     (`|x| <= w/2`, `|z| <= d/2`), base at or above the slab, top at or below
+     the floor's height. Touching the ceiling is allowed: the vault pillars
+     run slab to ceiling (`B.add(0.6, FH, 0.6, ...)`, `app.js:568`);
+   - on a `roof`: inside the footprint grown by 2 units on every side, base at
+     or above the slab, top at most 12 units above it. The roof palms overhang
+     the east edge by about 1 unit and stand about 7 units tall (`app.js:634`).
+
+   Comparisons use a tolerance of 0.001. This single check replaces v2's wall
+   mounting rule: today's wall screens (`z = -12.3`, 0.2 deep, `app.js:597`,
+   `:609`) must pass it, which is a test. A floor whose `height` is lowered
+   under an object's top is refused with that object's path.
+6. **Keep-out zones are not errors.** They are the warnings `keep_out` and
+   `low_clearance` below. Nothing collides with furniture in today's code and
+   routes are computed from fixed lines, not from what stands on the floor
+   (`planTo`, `app.js:777`), so an object in the aisle is ugly, not broken.
+   Making them errors would also refuse today's tower: see "The seed and the
+   validator" below.
 7. Rules: every `place` names an existing building, and when it names a floor,
    an `office` or `basement` floor of that building; every pattern compiles.
 8. Deleting or re-kinding something a rule targets, or deleting a catalogue
    type or template that objects use, is refused and the answer lists the
    users.
 
-Warnings (the write succeeds):
+Warnings (the write succeeds; each carries a code and the object's path):
 
+- `keep_out`: a solid object reaches into the elevator core and its lobby
+  (the west 6.5 units of an indoor floor; `x < -15.5` on today's footprint,
+  `app.js:102`) or into the front aisle (the front 3.6 units; `z > 9.4`
+  today). `core/spot` and `core/huddle` never warn. Not raised on a roof.
+- `low_clearance`: an object's top is less than 0.8 under the ceiling.
 - Two objects overlap. Free-form pieces touch on purpose (a lamp on a table),
   and nothing collides with furniture today, so this is advice, not a rule.
 - A seat or a spot is inside another object's bounding box.
@@ -525,6 +539,32 @@ Warnings (the write succeeds):
 - A building with no `core/huddle`: its idle agents go to the first building's
   roof.
 - A rule that an earlier rule always shadows.
+
+**The seed and the validator.** The seed goes through the same validator as
+`office_put_world`, with no bypass and no seed-only tolerance. It must produce
+zero errors. Its warnings are expected and are recorded in a fixture
+(`tests/fixtures/seed_warnings.json`: code and path, in order), so a change
+that adds or removes one is seen in review. Read from `layoutLevel` at
+44cc9ee, the seed warns at least here:
+
+| Piece | Where | Warning |
+|---|---|---|
+| vault pillars, slab to ceiling | `app.js:568` | `low_clearance` |
+| lobby plants at `z = 9`, reaching `z = 9.55` | `app.js:576` | `keep_out` (aisle) |
+| dev floor plants at `z = 9` | `app.js:589` | `keep_out` (aisle) |
+| executive plant at `(-14.5, 9)`, scale 1.2, reaching `z = 9.66` | `app.js:616` | `keep_out` (aisle) |
+| first library shelf, centre `x = -14`, 3.6 wide, reaching `x = -15.8` | `app.js:602` | `keep_out` (core) |
+
+This list comes from reading the code, not from running it, so it may be
+short. The recorded fixture of section 6 is the authority: card 1 generates
+the warning fixture from the expanded seed and a reviewer reads it once.
+If the recorded tower shows a piece outside the volume limits of error 5,
+the limit is widened to admit it and the change is written here; the seed is
+never special-cased.
+
+What would change this: if furniture ever blocks movement, the two warnings
+become errors, with zones measured from the recorded fixture, and the seed's
+plants and shelf move first.
 
 ### 5.9 Seats
 
@@ -599,6 +639,25 @@ Two tables, created idempotently in the store's constructor the way
   it, how (`op`: the tool or `put`, `restore`, `settings`), and when.
 - **Saving a version** means giving it a `label` and pinning it
   (`office_save_version`). A pinned version is never pruned. Up to 50.
+- **Labels and pins have their own write path.** They are facts about a
+  history row, not about the world, so they do not go through the change
+  pipeline and the canonical JSON comparison does not apply to them. In one
+  transaction under the same advisory lock: read the `world_version` row for
+  `(tenant, rev)`, compare `label` and `pinned` with what was asked, and
+  `UPDATE` only those two columns when they differ. The `world` row, `doc`,
+  `rev`, `op`, `updated_by` and `updated_at` are untouched, no version is
+  added, nothing is pruned and no signal goes to live tabs. The answer has
+  its own no-change rule: the same label on an already pinned version returns
+  `changed: false`. `pinned: false` unpins and keeps the label; the row then
+  falls under normal retention at the next write. The 51st pin is refused
+  with `limit`. An unknown or pruned `rev` is refused with `not_found`. The
+  call is recorded in the app log with the actor, not in a column.
+- **Version 0 cannot be labelled or pinned.** It is the seed shipped in the
+  app: it has no history row, it is never pruned and it is always restorable,
+  so a pin would protect nothing. `office_save_version` on `rev: 0` is refused
+  with `not_stored`. That includes the default target on a tenant that has
+  never edited, where the current version is 0; the message says the built-in
+  tower is always available as version 0. No row is created to hold a label.
 - **Loading a version** is two things. *View*: `office_get_world` with `rev`,
   or the Office opened with `?version=<rev>`, which draws that version's
   structure with no occupants and changes nothing. *Restore*: write that
@@ -649,6 +708,33 @@ The mechanism is the one the looks revision already uses.
    when the `rev` it has drawn differs from a status frame or a snapshot,
    rebuilds in place, then applies the snapshot. A snapshot for a `rev` the tab
    has not drawn is held, newest only, until that structure arrives.
+   **Deltas are held with it.** Today the transport hands every delta to the
+   scene at once and moves its cursor on (`live.js:52-54`, `:88-89`). Left
+   alone, an arrival that follows a held snapshot would be drawn on the old
+   layout and then wiped when the held snapshot replaces the roster. So a
+   small pure gate, `frontend/worldsync.js`, sits between `live.js` and the
+   scene:
+   - `drawn`: the `rev` on screen. A snapshot whose `world.rev` equals it, and
+     every delta while nothing is held, pass straight through, as today.
+   - A snapshot for another `rev` is held and starts the structure fetch. From
+     then on every delta is appended to a queue instead of being applied. The
+     transport cursor keeps advancing; nothing is asked of the server again.
+   - A newer snapshot replaces the held one and empties the queue. This is
+     safe because the hub emits one snapshot per version and a snapshot is
+     complete.
+   - When the structure for the held `rev` is drawn: apply the held snapshot,
+     replay the queued deltas with `seq` above the snapshot's, in order, and
+     go back to passing through.
+   - If the structure that arrives is for a newer `rev` than the held
+     snapshot, keep it and keep holding: the snapshot for that `rev` is on its
+     way and will find its structure already fetched.
+   - **When it cannot replay, it asks for a fresh snapshot.** The queue passes
+     2,000 deltas, the structure fetch fails three times, or 10 s pass with a
+     snapshot still held: drop the held snapshot and the queue and call a new
+     `resync()` on the transport. In poll mode that is the next request sent
+     without `since`; in stream mode it is closing the `EventSource` and
+     opening a new one, which starts with a snapshot and carries no
+     `Last-Event-ID`. The old picture stays on screen meanwhile.
 4. **Bursts.** An agent that makes 60 small edits produces 60 versions. The
    tab draws only the newest: it starts at most one rebuild at a time and
    skips to the latest `rev` when one finishes. `office_apply` (one version for
@@ -751,7 +837,7 @@ Whole world and versions:
 |---|---|---|
 | `office_put_world` | `doc` | replaces the whole document. This is "by specification": write the file, put it |
 | `office_update_world` | `town?`, `defaults?`, `fallback?` | changes the fields given |
-| `office_save_version` | `label`, `rev?` | names and pins a version (the current one by default) so it is never pruned |
+| `office_save_version` | `label`, `rev?`, `pinned?` | names and pins a stored version (the current one by default) so it is never pruned; `pinned: false` unpins. History metadata only: no new version (section 7). `rev: 0` is refused with `not_stored` |
 | `office_restore_version` | `rev` | writes that version again as the newest. `rev: 0` is the seed |
 
 Buildings, floors, objects, catalogues:
@@ -831,7 +917,9 @@ purpose.
   iframe.
 - **REST behind it:** `GET api/world`, `GET api/world/versions`,
   `POST api/world/validate`, `PUT api/world`, `POST api/world/restore`,
-  `POST api/world/versions/{rev}/pin`. Reads use the looks read gate. Writes
+  `POST api/world/versions/{rev}/pin` (body `{label, pinned}`, the metadata
+  path of section 7; the card offers no Name button on version 0). Reads use
+  the looks read gate. Writes
   use the looks write gate (`routes.py:305-322`: identity, live membership,
   role, CSRF) and are recorded as `settings:<sub>`.
 
@@ -925,9 +1013,12 @@ Backend (`the_aw_office_app/`):
 
 Frontend:
 
+- `frontend/worldsync.js` (new, pure, no DOM): the hold, queue, replay and
+  resync gate of section 8, step 3. `frontend/live.js` gains `resync()` and nothing
+  else; its handlers stay as they are.
 - `frontend/layout.js` (new): the stack from a list of heights, the catalogue
-  loader, `expand(object)`, seat lists, the structure fetch. It and the two
-  JSON files must be added to `broadcast.STATIC` (`broadcast.py:142`) and to
+  loader, `expand(object)`, seat lists, the structure fetch. It,
+  `worldsync.js` and the two JSON files must be added to `broadcast.STATIC` (`broadcast.py:142`) and to
   the streamer's scoped key in the release that imports them.
 - `frontend/app.js`, one building from data:
   - `LEVELS` (`:105`) becomes data; `TOP`, `LOBBY`, `ROOM_ORDER` (`:1743`),
@@ -1021,6 +1112,11 @@ Kept from v2 and v1:
 - `world.py`: every error of 5.8 with a failing fixture and its JSON path;
   the section 5 example and the seed as positive fixtures; canonical form;
   a no-change write keeps the version.
+- **Seed through the write validator**: the seed passes the validator used
+  by `office_put_world` with zero errors, and its warnings equal
+  `seed_warnings.json`. A pillar exactly as tall as the floor passes; one
+  0.01 taller fails; an indoor object in the aisle warns `keep_out` and is
+  stored.
 - `shapes.py`: bounding box of every primitive at several rotations; a wall
   screen at `z = -12.3` passes and one through the back wall fails; cost
   counts; every cap refused one step past its value.
@@ -1034,6 +1130,12 @@ Kept from v2 and v1:
   together or not at all.
 - Idempotency: every upsert, delete and restore sent twice returns
   `changed: false` the second time.
+- Version metadata: pinning a stored version persists across a new store
+  instance and leaves `rev`, `doc` and the version count unchanged; the same
+  pin again returns `changed: false`; a pinned version survives pruning and
+  an unpinned one is pruned at the next write past 200; `rev: 0` returns
+  `not_stored`, with nothing stored and with something stored; the 51st pin
+  returns `limit`.
 - `office_apply`: all or nothing, failing index reported, one version.
 - `dry_run`: same answer, store untouched, no status frame.
 - Templates: a floor created from a template stores the copied objects; a
@@ -1045,6 +1147,13 @@ Kept from v2 and v1:
   tick; a new version produces exactly one snapshot.
 - Reducer: `relocate` exactly when placement changes; a fetched ancestor
   creates no occupant.
+- `worldsync.js`, pure (`node`), with a structure response the test delays:
+  a snapshot for a new version, then an arrival delta, then the structure.
+  The arrival is on screen afterwards and was never drawn on the old layout.
+  Also: a delta at or below the held snapshot's `seq` is not replayed; a
+  second snapshot drops the first one's queue; 2,001 queued deltas or a
+  failed fetch call `resync()` once; with nothing held, deltas pass through
+  untouched.
 - Frontend, pure (`node`): the stack with equal heights equals today's
   numbers; with mixed heights it is monotonic, continuous and its inverse
   round-trips.
@@ -1075,8 +1184,9 @@ Kept from v2 and v1:
   must stay equal. The shared fixture is the guard; it has to grow with every
   new primitive.
 - **Coordinates are absolute in the floor.** A footprint change moves the
-  keep-out zones, and objects that were valid can become invalid. The write
-  that changes a footprint is validated as a whole and refused if so.
+  walls and the keep-out zones. An object left outside the new footprint
+  makes the write fail (validated as a whole); an object left in a keep-out
+  zone only warns.
 - **Live edits are visible at once.** A wrong edit is on screen until someone
   restores. There is no "prepare, then publish".
 - **Seat order is document order.** Reordering desks moves people.
@@ -1120,7 +1230,9 @@ Kept from v2 and v1:
   animates. `fx` must map onto those same shared materials, not create one per
   part.
 - **A held snapshot.** The tab must not apply a snapshot whose version it has
-  not drawn.
+  not drawn, and must not apply the deltas that follow it either: `live.js`
+  dispatches them at once and advances `st.seq`, so a resume cursor is no way
+  to get them back. They go through `worldsync.js` (section 8, step 3).
 - **New frontend files** go into `broadcast.STATIC` and the streamer's scoped
   key before the release that imports them (the `dj.js` trap,
   `docs/the-aw-office.md:214`).
@@ -1147,8 +1259,10 @@ ships on its own and leaves the Office working. All are in
    the two tables, the caps, the cost count. No route, no visible change.
    Depends on: nothing.
    Acceptance: the seed proof of section 6 passes (today's recorded box list
-   equals the expanded seed, seats in order); every error of 5.8 has a failing
-   fixture; the store tests of section 14 pass against Postgres; two-tenant
+   equals the expanded seed, seats in order); the seed passes the write
+   validator with zero errors and its warnings equal the recorded list; every
+   error of 5.8 has a failing fixture; a label or pin on a stored version
+   persists without a new version and version 0 refuses it; the store tests of section 14 pass against Postgres; two-tenant
    isolation on the store; an install with nothing stored reports the seed at
    version 0.
 2. **MCP tools and read routes for the world.**
@@ -1171,15 +1285,17 @@ ships on its own and leaves the Office working. All are in
    within one tick; the structure never contains `rules`; an old tab reloads
    once.
 4. **Draw the world from the file (one building).**
-   `layout.js`, the five primitives beside `box`, `fx`, the `switch` removed
+   `layout.js`, `worldsync.js` and `resync()` in `live.js`, the five primitives beside `box`, `fx`, the `switch` removed
    from `layoutLevel`, per-floor heights, the lounge from `idle` objects,
    rebuild in place, `?version=`, the camera range from the building height.
    Depends on: 3. Parallel with 2, 5 and 6. Its live checks need 2 merged.
    Acceptance: with nothing stored the tower is today's (the fixture is equal
    and a screenshot comparison agrees); a floor height changed over MCP shows
    without a page reload; an empty floor is empty and agents stand; a floor
-   shows exactly its objects and agents sit at its seats; a burst of 60 edits
-   settles on the newest; repeated edits do not grow GPU memory; frame rate
+   shows exactly its objects and agents sit at its seats; an agent that arrives
+   while the new structure is still loading is on screen afterwards (the
+   `worldsync.js` test of section 14); a burst of 60 edits settles on the
+   newest; repeated edits do not grow GPU memory; frame rate
    holds at the caps on the low-quality path, or the caps are lowered in this
    card.
 5. **Settings card.**
