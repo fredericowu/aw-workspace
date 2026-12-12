@@ -100,7 +100,9 @@ Rule matching (section 6) is unchanged from v1 apart from line references.
   read lazily from `ctx.config` (`plugin.py:9`).
 - **Core db facade** (`src/apps/db_tables.py:60-82`): `create` is
   `CREATE TABLE IF NOT EXISTS`, each `execute` commits on its own,
-  `execute_multi` allows one statement over several own tables.
+  `execute_multi` allows one statement over several own tables, and
+  `session` (`:107`) hands back a real session for a multi-statement
+  transaction.
 - **Prior decision that overlaps.** The approved Office v2 design (card
   `42f5bf3b-9510-8124-90c6-f69372786310`) defines Town = tenant and
   **building = workspace**. Its Phase 4 (card
@@ -289,7 +291,8 @@ each one a piece `layoutLevel` already draws:
 | `box` | decor | w, d, h | `color`, `glow` 0 to 1 | the primitive, `Batch.add` |
 | `sign` | decor, wall | w, h | `text` (1 to 40 characters, the `tower.py` rule), `color` | `neonTex`, `:302` |
 
-The origin of a `desk` is its seat, as in `deskUnit`. The sizes in the
+A wall type hangs on the back wall, at `z = -12.3` (rule 5 of 3.5). The
+origin of a `desk` is its seat, as in `deskUnit`. The sizes in the
 catalogue file are the authority; a Coder derives them from the drawing code.
 
 Built in and not placeable in v2: the pool, the bar, the DJ booth, the garage
@@ -313,9 +316,18 @@ Errors (the write is refused, every error carries a JSON path such as
    less.
 4. Object: unknown type; a property not in the type's schema or out of range;
    `size` on a dimension the type does not resize, or outside its bounds.
-5. Object bounds: the rotated footprint lies inside the interior
-   (`|x| <= 21`, `|z| <= 12`); `y >= 0` and `y + h <= height - 0.8`; a
-   wall object sits on a wall.
+5. Object bounds, for every type that is not a wall type: the rotated
+   footprint lies inside the interior (`|x| <= 21`, `|z| <= 12`); `y >= 0`
+   and `y + h <= height - 0.8`.
+   A wall type (`wall_screen`, `sign`) is exempt from the `z` limit and
+   follows the mounting rule instead. v2 has one mounting plane, the back
+   wall, where today's code hangs its screens (`z = -12.3` at `app.js:597`
+   and `:609`; the slab's half depth is 13, `app.js:97`). The object's `z`
+   must be `-12.3` within `0.05` either way, `rot` must be 0, its width must
+   stay inside `|x| <= 21` and east of the elevator core
+   (`x - w/2 >= -15.5`), and the `y` rule above still applies. Anything else
+   is an error at the object's `z` or `rot` path. Other walls are not
+   mountable in v2.
 6. Keep-out zones: nothing in the elevator core and its lobby (`x < -15.5`,
    the `ROOMS` west edge at `app.js:102`) and nothing in the front aisle
    (`z > 9.4`), because every route crosses them (`planTo`, `app.js:777`).
@@ -375,10 +387,33 @@ Three tables, created idempotently in `DbSpaceStore.__init__` the way
 - **`gen`** is the live generation of the workspace: it grows on every write to
   the live space and on every activation. It is the only thing the hub reads
   each tick.
-- **Write = one statement** through `ctx.db.execute_multi` over the three
-  tables: the compare-and-swap on `space`, the history insert, the prune, and
-  the `gen` bump when the space is the live one. The facade commits each call
-  alone (`db_tables.py:69`), so anything split across calls can half-apply.
+- **Every mutation is one transaction behind one workspace lock.** Edit,
+  restore, activation and deletion all go through `ctx.db.session(...)`
+  (`src/apps/db_tables.py:107`, a real SQLAlchemy session; the precedent is
+  `research_search_app/deletes.py:51`), never through `execute` or
+  `execute_multi`, which commit each call alone (`db_tables.py:103-105`). The
+  transaction's first statement is
+  `pg_advisory_xact_lock(hashtextextended('the-aw-office:layout:' || tenant || ':' || workspace, 0))`.
+  Everything after it runs under the lock and is released at commit or
+  rollback. Postgres runs these at READ COMMITTED, so each statement after the
+  lock sees what the previous lock holder committed. The lock is advisory
+  because "no row" is a valid state (the default space, generation 0) and a
+  row lock cannot guard a row that does not exist. A hash collision between
+  two workspaces costs a short wait and nothing else.
+- **Inside the lock, in this order:** read the live pointer; read the space
+  row; decide; write. An **edit** does the compare-and-swap on `space`, the
+  history insert, the prune, and bumps `gen` if the pointer it just read names
+  this space. An **activation** checks the target exists (or is `main`), sets
+  the pointer and bumps `gen`. A **deletion** refuses if the pointer it just
+  read names the space, then removes the space and its history. Because the
+  pointer is read under the same lock that activation writes it under, an edit
+  can no longer commit against a pointer that moved, and a deletion can no
+  longer remove a space that became live a moment earlier.
+- **Why one statement was not enough.** v2's first draft put an edit in one
+  CTE and activation in another. Each was atomic alone, and the pair still
+  raced: the edit read "B is a draft", activation made B live at generation
+  12, the edit committed with no bump, and a worker that had drawn B before
+  the edit stayed on the old layout at generation 12 for good.
 - **Compare-and-swap, with a first-write arm** (unchanged from v1): a space
   that was never stored reports revision 0; `expected_rev = 0` is an atomic
   `INSERT ... ON CONFLICT DO NOTHING RETURNING rev`, `expected_rev >= 1` is
@@ -419,7 +454,17 @@ The reload *action* (clear caches, reload the page) is not used for layout.
    `layout: {space, gen}`, present only after the first read, like `reload`.
    Delivery is about 2 s on any worker; the worker that took the MCP call
    pushes at once through a `set_layout` twin of `set_reload` (`hub.py:191`).
-2. **Server reaction.** When `gen` changes the hub loads the live document,
+2. **Server reaction.** The tick's `{space, gen}` read is only a trigger.
+   When it differs from what the hub holds, the hub calls
+   `store.read_live()`: **one `SELECT`** that joins `space_live` to `space`
+   and returns `space`, `gen`, `rev` and `doc` together (a `VALUES` row for
+   the workspace left-joined to both tables, so "no row" still yields `main`,
+   generation 0 and the default document). One statement is one snapshot, and
+   writers commit the document and the generation together (section 4), so the
+   pair is always consistent. The hub labels everything with the `gen` that
+   read returned, never with the trigger's value: if a write lands between the
+   two reads, the hub simply publishes the newer generation with its own
+   document. It then
    compiles the rules, re-resolves every occupant, calls `reducer.rebase()`
    (`reducer.py:626`) and broadcasts a fresh snapshot, the path a roster change
    already takes (`hub.py:351-355`). The snapshot gains `layout: {space, gen}`
@@ -427,11 +472,14 @@ The reload *action* (clear caches, reload the page) is not used for layout.
    `f`. The snapshot does **not** carry buildings, floors or objects.
 3. **Structure route.** `GET api/layout/structure` returns the live space
    without `rules` and `fallback`, plus `gen`, behind the looks read gate
-   (`routes.py:278-293`: a member's identity or the master key). The browser
+   (`routes.py:278-293`: a member's identity or the master key). It uses the
+   same `read_live()` and returns the `gen` that came with the document, so a
+   structure and its label cannot disagree either. The browser
    fetches it when the `gen` it has drawn differs from the one on a status
    frame or a snapshot, rebuilds the buildings in place, then applies the
    snapshot. A snapshot for a `gen` the tab has not drawn yet is held, newest
-   only, until the structure arrives.
+   only, until a structure with that `gen` or a later one arrives; a structure
+   older than the held snapshot is refetched, not applied.
 4. **Old tabs.** `SNAPSHOT_VERSION` and `VIEWER_V` go to 3; a tab running older
    code reloads itself on the first v3 snapshot (`app.js:1981`). That is the
    one place a page reload happens, and it is existing behaviour.
@@ -770,7 +818,20 @@ Kept from v1:
   no-op write keeps the revision; first-write arm and CAS conflicts against
   Postgres (two simultaneous first saves give one revision 1 and one conflict);
   history prune and restore; a write to the live space bumps `gen` in the same
-  statement, a write to a draft does not.
+  transaction, a write to a draft does not.
+- Wall mounting: a `wall_screen` at `z = -12.3` and at `-12.34` passes; at
+  `-12.0`, at `-12.4`, with `rot: 90`, or reaching `x < -15.5` fails with the
+  path of the offending field.
+- Races, against Postgres with two connections (the first holds the advisory
+  lock open, the second must block, then see the first one's commit):
+  edit of draft B against activation of B, in both orders, always ends with
+  the edited document at a generation later than any at which the old one was
+  visible; deletion of B against activation of B never leaves the pointer on
+  a missing space; two edits of one space give one revision and one conflict.
+- Consistent read: commit an edit between the hub's trigger read and
+  `read_live()`; the snapshot carries the new generation with the new
+  document, never the old generation with new placements. The same for the
+  structure route.
 - Idempotency: every upsert, delete, create and activate sent twice returns
   `changed: false` the second time at the same revision.
 - `office_apply`: all-or-nothing, failing index reported, one revision.
@@ -832,9 +893,15 @@ Kept from v1:
   `hub.tenant` shortcut.
 - **The MCP gate is per tool.** The route-level `has_key` (`routes.py:256`)
   admits scoped keys. Do not widen it and do not rely on it for layout tools.
-- **One statement per write.** CAS, history, prune and the `gen` bump. A
-  `gen` bumped in a second call can be lost, and viewers then never hear of
-  the change.
+- **One locked transaction per mutation** (section 4): the advisory lock
+  first, then the pointer read, then the writes, all in one
+  `ctx.db.session` transaction. A `gen` bumped in a second call can be lost,
+  and a pointer read before the lock is stale. Either way viewers never hear
+  of a change. Declare the three tables as schema-less Core tables so the
+  engine's schema translation applies; raw `text()` SQL bypasses it.
+- **Read the document and its generation in one statement** (section 5). Two
+  reads can straddle a commit and label new placements with an old
+  generation.
 - **`ctx.db.create` cannot express a foreign key to another app table.**
   Integrity lives in the validator.
 - **`FH` is everywhere and some uses are not floor heights.** `i * FH` appears
