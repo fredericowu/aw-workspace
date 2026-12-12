@@ -11,3 +11,14 @@ anything added here becomes searchable on the next
 `aw-workspace-cli knowledge-base --map-all && … --build`.
 
 Per-repo documentation stays in its own repo.
+
+## What goes here, and what does not
+
+`docs/` holds **only documentation about this repo itself**: `standards/`,
+`runbooks/` and `cli/` (the CLI reference).
+
+Designs, analyses and proposals do **not** go in the repo, and never under
+`docs/design/`. Put them in a presentation (`create_presentation`, then
+`attach_kanban_presentation` to the card) plus a card comment. `docs/design/`
+is gitignored and untracked; never `git add -f` an ignored path. See "Where
+docs and designs go" in `AGENTS.md`.
