@@ -89,6 +89,31 @@ def test_operation_requires_an_id(app):
     assert _call(app, "get_app_operation")["error"]["code"] == "bad_request"
 
 
+def test_operation_calls_match_the_ops_signatures(app, monkeypatch):
+    """Regression: the handler once passed ``jobs=`` to get_operation, whose
+    signature takes ``is_live`` (pylint E1123/E1125). Bind the real signatures."""
+    import inspect
+
+    from src.apps import marketplace_ops as ops
+
+    seen = {}
+
+    def fake_get(*a, **kw):
+        inspect.signature(ops.get_operation).bind(*a, **kw)
+        seen["live"] = kw["is_live"]
+        return {"id": a[0], "status": "running"}
+
+    def fake_list(*a, **kw):
+        inspect.signature(ops.list_operations).bind(*a, **kw)
+        return []
+
+    monkeypatch.setattr(ops, "get_operation", fake_get)
+    monkeypatch.setattr(ops, "list_operations", fake_list)
+    assert _call(app, "get_app_operation", {"operation_id": "op1"})["operation"]["id"] == "op1"
+    assert callable(seen["live"])
+    assert _call(app, "get_app_operation", {"app_id": "weather"})["operations"] == []
+
+
 def test_registration_content_version_and_no_rewrite(tmp_path, monkeypatch):
     monkeypatch.setenv("AW_WORKSPACE_API_KEY", "k")
     assert mm.register_core_mcp(port=9030, version="v1.2.3", root=str(tmp_path)) is True

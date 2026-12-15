@@ -195,18 +195,18 @@ def app_info(runtime, jobs, args: dict) -> dict:
     return out
 
 
-def operation(runtime, jobs, args: dict) -> dict:
+def operation(runtime, is_live, args: dict) -> dict:
     from src.apps import marketplace_ops as ops
 
     op_id = str(args.get("operation_id") or "").strip()
     if op_id:
-        row = ops.get_operation(op_id, runtime=runtime, jobs=jobs)
+        row = ops.get_operation(op_id, runtime=runtime, is_live=is_live)
         return {"ok": True, "operation": row} if row else refusal(
             "not_found", f"no operation {op_id!r}")
     app_id = str(args.get("app_id") or "").strip()
     if not app_id:
         return refusal("bad_request", "operation_id or app_id is required")
-    return {"ok": True, "operations": ops.list_operations(app_id, 5)}
+    return {"ok": True, "operations": ops.list_operations(app_id, 5, runtime=runtime, is_live=is_live)}
 
 
 def sources(args: dict) -> dict:
@@ -241,7 +241,11 @@ async def dispatch_tool(app: FastAPI, name: str, args: dict, headers) -> dict:
     if name == "get_marketplace_app":
         return await asyncio.to_thread(app_info, runtime, jobs, args)
     if name == "get_app_operation":
-        return await asyncio.to_thread(operation, runtime, jobs, args)
+        # Liveness comes from the shared job tracker; the probe must run off the loop.
+        from src.apps import marketplace_ops as ops
+
+        is_live = ops.make_live_checker(jobs, asyncio.get_running_loop())
+        return await asyncio.to_thread(operation, runtime, is_live, args)
     if name == "list_marketplace_sources":
         return await asyncio.to_thread(sources, args)
     if name == "test_marketplace_source":
