@@ -30,7 +30,8 @@ from src.api.agent_routes import register_agent_routes, sync_on_boot
 from src.api.folders import register_folder_routes
 from src.api.about import register_about_routes
 from src.api.guest_users import register_guest_user_routes
-from src.api.marketplace import reconcile_sources_on_boot, register_marketplace_ops_routes, register_marketplace_routes
+from src.api.marketplace import (guard_protected_setting, reconcile_sources_on_boot, register_agent_access_routes,
+                                 register_marketplace_ops_routes, register_marketplace_routes)
 from src.api.marketplace_mcp import register_marketplace_mcp_routes
 from src.api.identity import _extract_token, decode_identity_jwt, require_identity
 from src.api.models import Setting
@@ -839,6 +840,7 @@ def create_app() -> FastAPI:
     # See src/api/marketplace.py.
     register_marketplace_routes(app)
     register_marketplace_ops_routes(app)
+    register_agent_access_routes(app)
     register_marketplace_mcp_routes(app)
 
     # POST /api/agent/sync — the HTTP face of `aw-workspace-cli agent sync`,
@@ -892,6 +894,8 @@ def create_app() -> FastAPI:
 
     @app.put("/api/settings/{key}")
     async def put_setting(key: str, value: dict, identity: dict = Depends(require_identity)):
+        # The generic KV must not be a side door around the JWT-only route.
+        guard_protected_setting(key, identity)
         await asyncio.to_thread(_write_setting, key, value)
         return {"key": key, "value": value, "schema": get_workspace_schema()}
 

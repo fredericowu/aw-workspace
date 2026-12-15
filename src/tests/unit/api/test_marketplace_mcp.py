@@ -41,6 +41,7 @@ def app(monkeypatch):
     cat = {"apps": [{"id": "weather", "version": "1.1.0", "repo": "o/weather", "_source_id": "official"},
                     {"id": "notes", "version": "0.3.0", "repo": "o/notes"}]}
     monkeypatch.setattr(mm, "_app_state", mm._app_state)
+    monkeypatch.setattr("src.api.marketplace.read_agent_access", lambda: "read")
     monkeypatch.setattr("src.apps.catalog.get_catalog", lambda force=False: cat)
     monkeypatch.setattr(ops.catalog_mod, "is_marketplace_app", lambda a, r: True)
     return a
@@ -53,11 +54,12 @@ def _call(app, name, args=None):
     return json.loads(resp["result"]["content"][0]["text"])
 
 
-def test_tools_list_is_static_and_read_only(app):
+def test_tools_list_is_static(app):
     resp = asyncio.run(mm.handle_request(app, {"id": 1, "method": "tools/list"}, {}))
     names = [t["name"] for t in resp["result"]["tools"]]
     assert names == ["list_marketplace_apps", "get_marketplace_app", "get_app_operation",
-                     "list_marketplace_sources", "test_marketplace_source"]
+                     "list_marketplace_sources", "test_marketplace_source",
+                     "install_app", "update_app", "update_all_apps"]
 
 
 def test_list_apps_states_and_filter(app):
