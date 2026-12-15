@@ -410,6 +410,11 @@ async def _boot_reconcile_and_sync(app: FastAPI) -> None:
     try:
         if provisioner:
             app.state.boot_phase = "provisioning"
+            # A follower promoted to leader (the old leader died) may hold
+            # early-attached apps: unload them so the provisioning pass sees
+            # them as absent and starts their services, instead of skipping
+            # them as present_unchanged.
+            await app.state.app_reconciler.release_early_attached()
             try:
                 await reconcile_on_boot(app)
             finally:
@@ -420,6 +425,7 @@ async def _boot_reconcile_and_sync(app: FastAPI) -> None:
             log.info("apps: the leader finished this boot's app reconcile: "
                      "converging to what it left on disk")
             await attach_on_boot(app)
+            app.state.app_reconciler.finish_early_attach()
     finally:
         app.state.boot_phase = "ready"
     # AFTER reconcile: an app's activate() copies its contributes.skills

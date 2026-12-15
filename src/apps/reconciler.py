@@ -240,6 +240,8 @@ class Reconciler:
         self.local = local if local is not None else LocalMirror()
         self._fetch = fetch
         self._remove = remove
+        # app_id -> mirror-row fingerprint at follower early attach.
+        self._early_fp: dict[str, tuple] = {}
         # W3: the apps:changed publisher + the cross-worker provisioning
         # mutex. Optional so every existing unit test that builds a bare
         # Reconciler keeps working unchanged (and behaves exactly as it did
@@ -631,6 +633,29 @@ class Reconciler:
                 return await self._attach_current_in_process()
         return await self._attach_current_in_process()
 
+    @staticmethod
+    def _row_fingerprint(row: dict[str, Any]) -> tuple:
+        return (row.get("version"), bool(row.get("signed")),
+                tuple(sorted(row.get("granted_permissions") or [])))
+
+    def finish_early_attach(self) -> None:
+        """This worker is a settled follower: stop tracking early attaches."""
+        self._early_fp.clear()
+
+    async def release_early_attached(self) -> list[str]:
+        """Unload (no provisioning side effects) whatever the follower pre-wait
+        attach mounted. Called when this worker is promoted to leader: the
+        provisioning reconcile must see those apps as not loaded, otherwise it
+        classifies them present_unchanged and never starts their services."""
+        released = list(self._early_fp)
+        self._early_fp.clear()
+        for app_id in released:
+            try:
+                await self.detach(app_id)
+            except Exception:  # noqa: BLE001
+                log.exception("apps: could not release early-attached %s", app_id)
+        return released
+
     def _on_disk_current(self, app_id: str, rows: dict[str, dict[str, Any]],
                          _stack: tuple[str, ...] = ()) -> bool:
         """True when ``app_id`` (and its required app dependencies) is on disk
@@ -643,7 +668,8 @@ class Reconciler:
             if not os.path.isdir(package_dir):
                 return False
             manifest = load_manifest(package_dir)  # half-written dir => raises
-            if not row.get("version") or manifest.version != row["version"]:
+            if (manifest.id != app_id or not row.get("version")
+                    or manifest.version != row["version"]):
                 return False
             return all(self._on_disk_current(d["id"], rows, (*_stack, app_id))
                        for d in self._required_app_dependencies(manifest))
@@ -662,9 +688,32 @@ class Reconciler:
             if not await asyncio.to_thread(self._on_disk_current, app_id, rows):
                 skipped.append(app_id)
                 continue
+            before = set(self.runtime.loaded_slugs())
             try:
                 await self.attach(app_id, rows)
-                attached.append(app_id)
+                # attach() also loads required dependencies recursively, and a
+                # package swapped after validation registers under ITS manifest
+                # id: judge everything this call newly loaded, not just app_id.
+                new = [a for a in self.runtime.loaded_slugs() if a not in before]
+                bad = False
+                for a in new:
+                    loaded = self.runtime.get(a)
+                    if a not in rows or loaded is None or \
+                            loaded.manifest.version != rows[a].get("version"):
+                        bad = True
+                if not bad and self.runtime.get(app_id) is None:
+                    bad = True
+                if bad:
+                    # The leader replaced a package between the check and the
+                    # load: do not keep serving bytes the mirror does not
+                    # describe. It converges after the leader's pass.
+                    for a in reversed(new):
+                        await self.detach(a)
+                    skipped.append(app_id)
+                    continue
+                for a in new:
+                    self._early_fp[a] = self._row_fingerprint(rows[a])
+                    attached.append(a)
             except Exception as e:  # noqa: BLE001
                 log.exception("apps: early attach failed for %s", app_id)
                 errors.append({"app_id": app_id, "action": "attach", "error": str(e)})
@@ -688,6 +737,13 @@ class Reconciler:
             loaded = self.runtime.get(app_id)
             stale = bool(row) and bool(row.get("version")) and bool(loaded) and \
                 row.get("version") != loaded.manifest.version
+            # An early-attached app was mounted with the mirror row as it was
+            # BEFORE the leader's pass: a same-version change of trust or
+            # grants must remount it, which the version check alone misses.
+            early_fp = self._early_fp.get(app_id)
+            if row is not None and early_fp is not None and \
+                    early_fp != self._row_fingerprint(row):
+                stale = True
             if row is not None and not stale:
                 continue
             try:
@@ -706,6 +762,16 @@ class Reconciler:
             except Exception as e:  # noqa: BLE001
                 log.exception("apps: converge failed to attach %s", app_id)
                 errors.append({"app_id": app_id, "action": "attach", "error": str(e)})
+
+        # Keep early-attach ownership across broadcasts (a promoted follower
+        # must still release them): re-baseline to what is mounted now, and
+        # forget what is no longer loaded. finish_early_attach() ends it.
+        for app_id in list(self._early_fp):
+            row = rows.get(app_id)
+            if row is None or not self.runtime.is_loaded(app_id):
+                self._early_fp.pop(app_id, None)
+            else:
+                self._early_fp[app_id] = self._row_fingerprint(row)
 
         # Third case, beside attach and detach: an app that stays loaded at the
         # same version whose CONFIG moved under this worker — another worker
