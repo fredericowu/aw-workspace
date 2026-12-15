@@ -270,11 +270,18 @@ class ServiceSupervisor:
         # guaranteed to lose to a bind collision.
         self._reap_orphan(svc)
 
+        if not self._still_active(svc):
+            lease.release()
+            raise ServiceError(
+                f"service {service_id!r} was detached or stopped for {app_id!r} "
+                "while its start was waiting; not spawning")
+
         svc.lease = lease
         svc.log_lines.clear()
         svc.last_exit_code = None
         svc.proc = subprocess.Popen(
             shlex.split(svc.start), cwd=svc.package_dir,
+            env={**os.environ, "AW_SERVICE_KEY": f"{app_id}/{service_id}"},
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, bufsize=1,
             start_new_session=True,  # own process group so stop kills children
@@ -283,6 +290,13 @@ class ServiceSupervisor:
             svc.last_spawn_monotonic = time.monotonic()
             svc.state = STATE_RUNNING
         log.info("apps: started service %s/%s pid=%s", app_id, service_id, svc.proc.pid)
+        if not self._still_active(svc):
+            # A detach (forget_all_for) or stop landed between the check above
+            # and the spawn: nobody will ever stop this process, so do it here.
+            self._kill_detached(svc)
+            raise ServiceError(
+                f"service {service_id!r} was detached or stopped for {app_id!r} "
+                "during its start; the new process was stopped")
 
         def _pump(proc: subprocess.Popen, buf: deque[str], own_lease: ServiceLease) -> None:
             try:
@@ -347,6 +361,29 @@ class ServiceSupervisor:
         )
         svc._reader_thread.start()
         return self.status(app_id, service_id)
+
+    def _still_active(self, svc: _Service) -> bool:
+        """Is ``svc`` still the registered entry, and still wanted running?"""
+        with svc.lock:
+            return (self._services.get(svc.key) is svc
+                    and svc.desired == DESIRED_RUNNING)
+
+    def _kill_detached(self, svc: _Service) -> None:
+        proc = svc.proc
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                proc.terminate()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5.0)
+        if svc.lease is not None:
+            svc.lease.release()
+            svc.lease = None
+        svc.proc = None
 
     # ------------------------------------------------------------------
     # Restart loop (design §B.2)
@@ -630,7 +667,10 @@ class ServiceSupervisor:
                 # Only a cwd the kernel reports as deleted proves the install
                 # it runs from is gone. "Differs from ours" alone would also
                 # match an unrelated service sharing the same argv.
-                if not os.readlink(f"/proc/{entry}/cwd").endswith(" (deleted)"):
+                cwd_link = os.readlink(f"/proc/{entry}/cwd")
+                if not cwd_link.endswith(" (deleted)"):
+                    continue
+                if not self._belongs_to(svc, entry, cwd_link[:-len(" (deleted)")]):
                     continue
                 if os.getsid(entry) != entry:
                     continue
@@ -648,6 +688,30 @@ class ServiceSupervisor:
             self._terminate_pid(entry)
             killed = True
         return killed
+
+    @staticmethod
+    def _belongs_to(svc: _Service, pid: int, old_cwd: str) -> bool:
+        """Positive evidence that ``pid`` is THIS app's service, not another
+        app's process that happens to share the command line.
+
+        Two independent proofs, either suffices; a contradicting one vetoes:
+        the spawn-time env marker (``AW_SERVICE_KEY=<app>/<service>``, set by
+        ``start()``), or — for a process started before the marker existed —
+        a deleted cwd that is this service's own package dir under a sibling
+        name (``<pkg>`` or ``<pkg>.<suffix>``, e.g. ``the-aw-office.old``).
+        """
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                for item in f.read().split(b"\0"):
+                    if item.startswith(b"AW_SERVICE_KEY="):
+                        return item[len(b"AW_SERVICE_KEY="):].decode() == \
+                            f"{svc.app_id}/{svc.service_id}"
+        except (OSError, UnicodeDecodeError):
+            return False
+        want = os.path.realpath(svc.package_dir)
+        return (os.path.dirname(old_cwd) == os.path.dirname(want)
+                and (old_cwd == want
+                     or os.path.basename(old_cwd).startswith(os.path.basename(want) + ".")))
 
     @staticmethod
     def _ppid(pid: int) -> int:

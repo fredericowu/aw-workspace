@@ -386,7 +386,7 @@ def test_manual_start_replaces_a_stale_process_held_by_another_worker(tmp_path):
     ``restart`` reported "running" without replacing anything."""
     app_id, service_id = f"svc-{uuid.uuid4().hex[:8]}", "worker"
     cmd = _unique_sleep()
-    old_dir, new_dir = tmp_path / "old", tmp_path / "new"
+    old_dir, new_dir = tmp_path / "svc.old", tmp_path / "svc"
     old_dir.mkdir()
     new_dir.mkdir()
     owner, other = ServiceSupervisor(), ServiceSupervisor()
@@ -424,3 +424,67 @@ def test_manual_start_never_touches_a_peer_running_the_current_package_dir(tmp_p
     finally:
         for w in (other, owner):
             w.stop(app_id, service_id)
+
+
+def test_stale_recovery_never_kills_another_apps_identical_command(tmp_path):
+    """Review finding: two apps sharing a command line. App B's process has a
+    deleted cwd; starting app A (a different service, healthy holder elsewhere)
+    must not signal it."""
+    suffix = uuid.uuid4().hex[:8]
+    cmd = _unique_sleep()
+    b_dir, a_dir = tmp_path / "b", tmp_path / "a"
+    b_dir.mkdir()
+    a_dir.mkdir()
+    b_owner, a_holder, a_other = (ServiceSupervisor() for _ in range(3))
+    b_owner.register(f"appb-{suffix}", "worker", cmd, str(b_dir), autostart=False)
+    a_holder.register(f"appa-{suffix}", "worker", cmd, str(a_dir), autostart=False)
+    a_other.register(f"appa-{suffix}", "worker", cmd, str(a_dir), autostart=False)
+    try:
+        b_pid = b_owner.start(f"appb-{suffix}", "worker")["pid"]
+        a_holder.start(f"appa-{suffix}", "worker")
+        b_dir.rmdir()
+        a_other.start(f"appa-{suffix}", "worker")  # refused by A's own lease
+        assert _alive(b_pid)
+    finally:
+        b_owner.stop(f"appb-{suffix}", "worker")
+        a_holder.stop(f"appa-{suffix}", "worker")
+
+
+def test_detach_during_stale_recovery_leaves_no_live_unregistered_process(tmp_path):
+    """Review finding: forget_all_for between the stale kill and the spawn used
+    to leave a live process with an owned lease and no registration."""
+    app_id, service_id = f"svc-{uuid.uuid4().hex[:8]}", "worker"
+    cmd = _unique_sleep()
+    old_dir, new_dir = tmp_path / "svc.old", tmp_path / "svc"
+    old_dir.mkdir()
+    new_dir.mkdir()
+    owner, other = ServiceSupervisor(), ServiceSupervisor()
+    owner.register(app_id, service_id, cmd, str(old_dir), autostart=False)
+    other.register(app_id, service_id, cmd, str(new_dir), autostart=False)
+    try:
+        stale = owner.start(app_id, service_id)["pid"]
+        old_dir.rmdir()
+        real_reap = other._reap_stale_holder
+
+        def reap_then_detach(svc):
+            killed = real_reap(svc)
+            other.forget_all_for(app_id)  # lands inside the recovery window
+            return killed
+
+        other._reap_stale_holder = reap_then_detach
+        with pytest.raises(Exception):
+            other.start(app_id, service_id)
+        assert not _alive(stale)
+        assert is_lease_held_anywhere(app_id, service_id) is False
+        assert not [p for p in other._candidate_pids()
+                    if _alive(p) and _cmdline(p) == cmd.split()]
+    finally:
+        owner.stop(app_id, service_id)
+
+
+def _cmdline(pid: int) -> list[str]:
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return [p.decode() for p in f.read().split(b"\0") if p]
+    except OSError:
+        return []
