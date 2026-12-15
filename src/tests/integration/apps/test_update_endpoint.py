@@ -240,3 +240,30 @@ def test_uninstall_of_a_genuinely_unknown_app_is_still_404(tmp_path, monkeypatch
         assert r.status_code == 404
 
     _async(run())
+
+
+def test_routes_delegate_to_marketplace_ops(tmp_path, monkeypatch):
+    """The legacy routes and the ops layer must reach the same start_* bodies,
+    so the incident-driven rules (config inheritance, derived trust) live once."""
+    from src.apps import marketplace_ops
+
+    repo_v1 = _make_app_repo(tmp_path, "widget", "1.0.0")
+    cloud = FakeCloud()
+    app, runtime, reconciler = _app(tmp_path, monkeypatch, cloud)
+    calls = []
+    monkeypatch.setattr(marketplace_ops, "start_install",
+                        lambda spec, **kw: calls.append(("install", spec.app_id)))
+    monkeypatch.setattr(marketplace_ops, "start_update",
+                        lambda slug, loaded, **kw: calls.append(("update", slug)))
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://t") as c:
+            r = await c.post("/api/apps/install", json={"app_id": "widget", "repo": repo_v1})
+        assert r.status_code == 202
+        await reconciler.install(AppSpec(app_id="widget", repo=repo_v1, ref="main"))
+        r = await _post(app, "/api/apps/widget/update")
+        assert r.status_code == 202
+
+    _async(run())
+    assert calls == [("install", "widget"), ("update", "widget")]
