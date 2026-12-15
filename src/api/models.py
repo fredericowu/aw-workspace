@@ -14,6 +14,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import Index, text
 from sqlmodel import Column, Field, SQLModel
 
 
@@ -151,6 +152,13 @@ class MarketplaceOperation(SQLModel, table=True):
     """
 
     __tablename__ = "marketplace_operations"  # type: ignore[assignment]
+    # One ACTIVE operation per app: the insert is the atomic cross-worker
+    # reservation (see ``marketplace_ops.create_operation``).
+    __table_args__ = (
+        Index("uq_marketplace_operations_active_app", "app_id", unique=True,
+              postgresql_where=text("status in ('running','scheduled')"),
+              sqlite_where=text("status in ('running','scheduled')")),
+    )
 
     id: str = Field(primary_key=True)
     action: str

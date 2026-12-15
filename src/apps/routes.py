@@ -1052,13 +1052,20 @@ def register_apps_routes(app: FastAPI) -> AppRuntime:
             if a is not None
         ]
 
-    async def _record_rest_operation(action: str, app_id: str, to_version: str) -> str | None:
+    async def _record_rest_operation(action: str, app_id: str, to_version: str):
         """Audit row for a legacy install/update route (``requested_by: rest``).
-        Never lets an audit failure block the operation itself."""
+
+        The insert doubles as the atomic per-app reservation: returns
+        ``marketplace_ops.OperationConflict`` (the instance) when another
+        operation for this app is already running. Never lets any OTHER audit
+        failure block the operation itself (returns None)."""
         try:
             return await asyncio.to_thread(
                 marketplace_ops.create_operation, action, app_id, requested_by="rest",
-                to_version=to_version)
+                to_version=to_version, runtime=runtime,
+                is_live=marketplace_ops.make_live_checker(jobs, asyncio.get_running_loop()))
+        except marketplace_ops.OperationConflict as c:
+            return c
         except Exception:  # noqa: BLE001
             log.exception("apps: could not write the %s operation row for %s", action, app_id)
             return None
@@ -1144,6 +1151,8 @@ def register_apps_routes(app: FastAPI) -> AppRuntime:
         )
         write_cloud = bool(data.get("persist", True))
         operation_id = await _record_rest_operation("install", app_id, spec.version)
+        if isinstance(operation_id, marketplace_ops.OperationConflict):
+            return JSONResponse({"app_id": app_id, "status": "installing"}, status_code=202)
         marketplace_ops.start_install(
             spec, reconciler=reconciler, jobs=jobs, runtime=runtime,
             write_cloud=write_cloud, operation_id=operation_id)
@@ -1489,6 +1498,8 @@ def register_apps_routes(app: FastAPI) -> AppRuntime:
             return JSONResponse({"app_id": slug, "status": "installing"}, status_code=202)
 
         operation_id = await _record_rest_operation("update", slug, "")
+        if isinstance(operation_id, marketplace_ops.OperationConflict):
+            return JSONResponse({"app_id": slug, "status": "installing"}, status_code=202)
         marketplace_ops.start_update(
             slug, loaded, runtime=runtime, reconciler=reconciler, jobs=jobs,
             operation_id=operation_id)

@@ -47,7 +47,7 @@ import time
 from typing import Any
 from urllib.parse import urlsplit
 
-from fastapi import Body, Depends, FastAPI, HTTPException
+from fastapi import Body, Depends, FastAPI, HTTPException, Request
 from sqlmodel import select
 
 from src.api.db import get_session
@@ -519,7 +519,6 @@ def register_marketplace_ops_routes(app: FastAPI) -> None:
     ``register_apps_routes``; it is read at request time so registration order
     does not matter.
     """
-    from fastapi import Request
     from fastapi.responses import JSONResponse
 
     from src.apps import marketplace_ops as ops
@@ -571,10 +570,11 @@ def register_marketplace_ops_routes(app: FastAPI) -> None:
             return JSONResponse({"ok": False, "error": refused[0], "refusals": refused},
                                 status_code=409)
 
-        if await jobs.is_installing_shared(app_id):
-            running = await asyncio.to_thread(ops.active_operation, app_id)
-            return JSONResponse({"operation_id": (running or {}).get("id"),
-                                 "status": "running"}, status_code=202)
+        loop = asyncio.get_running_loop()
+        is_live = ops.make_live_checker(jobs, loop)
+
+        def _conflict(winner_id):
+            return JSONResponse({"operation_id": winner_id, "status": "running"}, status_code=202)
 
         if planned["effect"] == "noop":
             op_id = await asyncio.to_thread(
@@ -591,28 +591,40 @@ def register_marketplace_ops_routes(app: FastAPI) -> None:
                 return _bad(code, "this plan carries hazards; run /api/marketplace/plan first "
                             "and pass its plan_token", hazards=planned["hazards"])
 
-        detach = planned["detach"]
-        op_id = await asyncio.to_thread(
-            ops.create_operation, action, app_id, requested_by=channel, plan_json=planned,
-            from_version=planned["from_version"], to_version=planned["to_version"],
-            status=ops.SCHEDULED if detach else ops.RUNNING, caller=caller)
-        delay = 3.0 if detach else 0.0
-        if action == "update":
-            ops.start_update(app_id, runtime.get(app_id), runtime=runtime,
-                             reconciler=reconciler, jobs=jobs, operation_id=op_id,
-                             delay_s=delay)
-        else:
+        spec = None
+        if action == "install":
             from src.apps.catalog import get_catalog, is_marketplace_app
             from src.apps.reconciler import AppSpec
             from src.apps.routes import _config_for_install
 
             catalog = await asyncio.to_thread(get_catalog, False)
             entry = ops._catalog_entry(catalog, app_id) or {}
+            if (entry.get("version") or "") != planned["to_version"]:
+                return _bad("plan_stale", "the catalog moved after the plan; re-plan", 409)
             spec = AppSpec(
                 app_id=app_id, version=entry.get("version") or "", repo=entry.get("repo"),
                 ref=entry.get("ref") or "HEAD", granted_permissions=[],
-                config=_config_for_install(app_id, {}, runtime, reconciler),
-                signed=is_marketplace_app(app_id, entry.get("repo")))
+                # Sync DB read (LocalMirror.list): off the event loop.
+                config=await asyncio.to_thread(_config_for_install, app_id, {}, runtime, reconciler),
+                signed=await asyncio.to_thread(is_marketplace_app, app_id, entry.get("repo")))
+
+        # The insert is the atomic per-app reservation (partial unique index):
+        # reserve BEFORE any job starts, so two racing requests cannot both run.
+        detach = planned["detach"]
+        try:
+            op_id = await asyncio.to_thread(
+                ops.create_operation, action, app_id, requested_by=channel, plan_json=planned,
+                from_version=planned["from_version"], to_version=planned["to_version"],
+                status=ops.SCHEDULED if detach else ops.RUNNING, caller=caller,
+                runtime=runtime, is_live=is_live)
+        except ops.OperationConflict as c:
+            return _conflict(c.operation_id)
+        delay = 3.0 if detach else 0.0
+        if action == "update":
+            ops.start_update(app_id, runtime.get(app_id), runtime=runtime,
+                             reconciler=reconciler, jobs=jobs, operation_id=op_id,
+                             delay_s=delay, approved_version=planned["to_version"])
+        else:
             ops.start_install(spec, reconciler=reconciler, jobs=jobs, runtime=runtime,
                               operation_id=op_id, delay_s=delay)
         out = {"operation_id": op_id, "status": ops.SCHEDULED if detach else ops.RUNNING}
@@ -624,7 +636,9 @@ def register_marketplace_ops_routes(app: FastAPI) -> None:
     @app.get("/api/marketplace/operations/{operation_id}")
     async def get_operation(operation_id: str, identity: dict = Depends(require_identity)):
         runtime, _, jobs = _state()
-        row = await asyncio.to_thread(ops.get_operation, operation_id, runtime=runtime, jobs=jobs)
+        is_live = ops.make_live_checker(jobs, asyncio.get_running_loop())
+        row = await asyncio.to_thread(ops.get_operation, operation_id, runtime=runtime,
+                                      is_live=is_live)
         if row is None:
             raise HTTPException(status_code=404, detail=f"no operation {operation_id!r}")
         return row
@@ -632,4 +646,7 @@ def register_marketplace_ops_routes(app: FastAPI) -> None:
     @app.get("/api/marketplace/operations")
     async def get_operations(app_id: str | None = None, limit: int = 50,
                              identity: dict = Depends(require_identity)):
-        return {"operations": await asyncio.to_thread(ops.list_operations, app_id, limit)}
+        runtime, _, jobs = _state()
+        is_live = ops.make_live_checker(jobs, asyncio.get_running_loop())
+        return {"operations": await asyncio.to_thread(
+            ops.list_operations, app_id, limit, runtime=runtime, is_live=is_live)}

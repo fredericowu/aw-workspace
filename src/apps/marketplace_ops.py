@@ -24,10 +24,12 @@ import json
 import logging
 import os
 import time
+import types
 import uuid
-from typing import Any, Awaitable, Callable
+from typing import Any, Callable
 
 import anyio
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 
 from src.api.db import get_session
@@ -91,6 +93,8 @@ def verify_plan_token(token: str | None, action: str, app_id: str, from_version:
     ``plan_token_invalid`` / ``plan_token_expired``)."""
     if not token:
         return "plan_token_required"
+    if not isinstance(token, str) or not token.isascii():
+        return "plan_token_invalid"
     try:
         exp_s, sig = token.split(".", 1)
         expires_at = int(exp_s)
@@ -258,23 +262,61 @@ def _now() -> float:
     return time.time()
 
 
-def create_operation(action: str, app_id: str, *, requested_by: str, plan_json: dict | None = None,
-                     from_version: str = "", to_version: str = "", status: str = RUNNING,
-                     caller: dict | None = None, error: str | None = None) -> str:
-    """Blocking. Returns the new operation id."""
-    caller = caller or {}
-    row = MarketplaceOperation(
-        id=uuid.uuid4().hex, action=action, app_id=app_id, status=status,
-        from_version=from_version, to_version=to_version, requested_by=requested_by,
-        caller_run_id=caller.get("run_id") or "", caller_agent=caller.get("agent") or "",
-        caller_session_id=caller.get("session_id") or "",
-        plan=plan_json or {}, hazards=list((plan_json or {}).get("hazards") or []),
-        error=error, started_at=_now(),
-        finished_at=_now() if status not in ACTIVE_STATUSES else None)
+class OperationConflict(Exception):
+    """Another operation for this app is already running (the winner's id)."""
+
+    def __init__(self, operation_id: str | None):
+        super().__init__(operation_id)
+        self.operation_id = operation_id
+
+
+def _insert_operation(row: MarketplaceOperation) -> str:
+    operation_id = row.id  # read before commit: commit expires the instance
     with get_session() as session:
         session.add(row)
         session.commit()
-    return row.id
+    return operation_id
+
+
+def create_operation(action: str, app_id: str, *, requested_by: str, plan_json: dict | None = None,
+                     from_version: str = "", to_version: str = "", status: str = RUNNING,
+                     caller: dict | None = None, error: str | None = None,
+                     runtime=None, is_live: Callable[[str], bool] | None = None) -> str:
+    """Blocking. Returns the new operation id.
+
+    An ACTIVE row is also the per-app reservation: a partial unique index
+    (one active operation per app) makes the insert the atomic cross-worker
+    guard, so two racing requests cannot both start a job. The loser gets
+    :class:`OperationConflict` carrying the winner's id. A winner whose job is
+    gone (core restarted) is resolved first and the insert retried once.
+    """
+    caller = caller or {}
+    active = status in ACTIVE_STATUSES
+
+    def _row() -> MarketplaceOperation:
+        return MarketplaceOperation(
+            id=uuid.uuid4().hex, action=action, app_id=app_id, status=status,
+            from_version=from_version, to_version=to_version, requested_by=requested_by,
+            caller_run_id=caller.get("run_id") or "", caller_agent=caller.get("agent") or "",
+            caller_session_id=caller.get("session_id") or "",
+            plan=plan_json or {}, hazards=list((plan_json or {}).get("hazards") or []),
+            error=error, started_at=_now(),
+            finished_at=None if active else _now())
+
+    try:
+        return _insert_operation(_row())
+    except IntegrityError:
+        if not active:
+            raise
+    winner = active_operation(app_id)
+    if winner is not None and runtime is not None and is_live is not None:
+        winner = _resolve_row(winner, runtime=runtime, is_live=is_live)
+    if winner is not None and winner["status"] in ACTIVE_STATUSES:
+        raise OperationConflict(winner["id"])
+    try:
+        return _insert_operation(_row())
+    except IntegrityError:
+        raise OperationConflict((active_operation(app_id) or {}).get("id")) from None
 
 
 def finish_operation(operation_id: str, status: str, *, error: str | None = None,
@@ -312,29 +354,53 @@ def resolve_status(row: MarketplaceOperation, *, runtime, jobs_active: bool) -> 
     return INTERRUPTED
 
 
-def get_operation(operation_id: str, *, runtime, jobs) -> dict | None:
-    """Blocking (DB). ``jobs`` is the in-process tracker for liveness."""
+_LOST_JOB_ERROR = "core restarted or job lost before the result was observed"
+
+
+def make_live_checker(jobs, loop) -> Callable[[str], bool]:
+    """Sync liveness probe for worker threads: asks the SHARED job tracker (any
+    worker's job counts), not this process's dict. Must be called from a thread
+    other than ``loop``'s, i.e. from inside ``asyncio.to_thread``."""
+    def _live(app_id: str) -> bool:
+        return asyncio.run_coroutine_threadsafe(jobs.is_installing_shared(app_id), loop).result(10)
+    return _live
+
+
+def _resolve_row(out: dict, *, runtime, is_live: Callable[[str], bool]) -> dict:
+    """Resolve an ACTIVE row from the truth and persist a terminal result."""
+    if out["status"] not in ACTIVE_STATUSES:
+        return out
+    row = types.SimpleNamespace(status=out["status"], app_id=out["app_id"],
+                                to_version=out["to_version"])
+    status = resolve_status(row, runtime=runtime, jobs_active=is_live(out["app_id"]))
+    if status != out["status"]:
+        finish_operation(out["id"], status, error=None if status == SUCCEEDED_UNOBSERVED
+                         else _LOST_JOB_ERROR)
+        out = {**out, "status": status}
+    return out
+
+
+def get_operation(operation_id: str, *, runtime, is_live: Callable[[str], bool]) -> dict | None:
+    """Blocking (DB). ``is_live`` is the shared-tracker probe."""
     with get_session() as session:
         row = session.get(MarketplaceOperation, operation_id)
         if row is None:
             return None
-        live = jobs.is_installing(row.app_id)
-        status = resolve_status(row, runtime=runtime, jobs_active=live)
         out = _row_dict(row)
-    if status != out["status"]:
-        finish_operation(operation_id, status, error=None if status == SUCCEEDED_UNOBSERVED
-                         else "core restarted or job lost before the result was observed")
-        out["status"] = status
-    return out
+    return _resolve_row(out, runtime=runtime, is_live=is_live)
 
 
-def list_operations(app_id: str | None = None, limit: int = 50) -> list[dict]:
+def list_operations(app_id: str | None = None, limit: int = 50, *, runtime=None,
+                    is_live: Callable[[str], bool] | None = None) -> list[dict]:
     with get_session() as session:
         stmt = select(MarketplaceOperation).order_by(
             MarketplaceOperation.started_at.desc()).limit(max(1, min(limit, 200)))
         if app_id:
             stmt = stmt.where(MarketplaceOperation.app_id == app_id)
-        return [_row_dict(r) for r in session.exec(stmt).all()]
+        rows = [_row_dict(r) for r in session.exec(stmt).all()]
+    if runtime is None or is_live is None:
+        return rows
+    return [_resolve_row(r, runtime=runtime, is_live=is_live) for r in rows]
 
 
 def active_operation(app_id: str) -> dict | None:
@@ -400,7 +466,8 @@ def start_install(spec, *, reconciler, jobs, runtime, write_cloud: bool = True,
 
 
 def start_update(slug: str, loaded, *, runtime, reconciler, jobs,
-                 operation_id: str | None = None, delay_s: float = 0.0):
+                 operation_id: str | None = None, delay_s: float = 0.0,
+                 approved_version: str | None = None):
     """Start the background update job (body moved verbatim from
     ``POST /api/apps/{slug}/update``). Returns the :class:`InstallJob`."""
     from src.apps.reconciler import AppSpec
@@ -426,6 +493,15 @@ def start_update(slug: str, loaded, *, runtime, reconciler, jobs,
             catalog_version = catalog_entry.get("version") or ""
             catalog_repo = catalog_entry.get("repo")
             expected_version = catalog_version
+            # The plan the caller approved named ONE target. This job re-reads
+            # the catalog (after a possible detach delay), so refuse to move to
+            # anything else BEFORE touching desired state.
+            if approved_version is not None and catalog_version != approved_version:
+                expected_version = approved_version
+                jobs.mark_failed(
+                    slug, f"plan_stale: catalog moved from {approved_version!r} to "
+                          f"{catalog_version!r} after the plan was approved; re-plan")
+                return
 
             # Same version is NOT automatically nothing to do: the install
             # can still be at the wrong TRUST level, and trust decides
