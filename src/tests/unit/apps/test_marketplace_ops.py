@@ -9,6 +9,7 @@ from src.apps import marketplace_ops as ops
 
 @pytest.fixture(autouse=True)
 def _key(monkeypatch):
+    monkeypatch.setenv("AW_APPS_ROOT", "/opt/aw-workspace/apps")
     monkeypatch.setattr("src.api.workspace_api_key.get_workspace_api_key", lambda: "k-test")
     monkeypatch.setattr(ops.catalog_mod, "is_marketplace_app", lambda app_id, repo: True)
 
