@@ -324,3 +324,103 @@ def test_restart_dispatched_at_a_non_owning_worker_restarts_the_real_process(tmp
         worker_a.stop(app_id, service_id)
         worker_b.stop(app_id, service_id)
         assert is_lease_held_anywhere(app_id, service_id) is False
+
+
+def _unique_sleep() -> str:
+    # A command line no other process on the host can share, so the argv match
+    # in the reap paths only ever sees this test's own processes.
+    return f"sleep 3{uuid.uuid4().int % 10**6:06d}"
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    # A zombie still answers kill(0); read the real state.
+    try:
+        with open(f"/proc/{pid}/status", encoding="utf-8") as f:
+            return "\nState:\tZ" not in f.read()
+    except OSError:
+        return False
+
+
+def test_detaching_worker_stops_the_process_it_spawned_itself(tmp_path):
+    """Regression (card ee48f5b4): on an app update only the provisioning
+    worker ran ``stop_all_for``; every other worker ``forget_all_for`` and left
+    the process to "its owner" — which is that same detaching worker. The old
+    process kept serving the previous install with its lease live, so the new
+    worker's start was refused forever.
+
+    Two supervisors stand for two core workers: ``owner`` spawned the process,
+    ``provisioner`` is the one that runs the update's ``stop_all_for``.
+    """
+    app_id, service_id = f"svc-{uuid.uuid4().hex[:8]}", "worker"
+    cmd = _unique_sleep()
+    owner, provisioner = ServiceSupervisor(), ServiceSupervisor()
+    for w in (owner, provisioner):
+        w.register(app_id, service_id, cmd, str(tmp_path), autostart=False)
+    try:
+        pid = owner.start(app_id, service_id)["pid"]
+        assert pid and _alive(pid)
+
+        provisioner.stop_all_for(app_id)  # signals nothing: it has no handle
+        assert _alive(pid)
+
+        owner.forget_all_for(app_id)  # the detaching owner stops its own child
+
+        deadline = time.monotonic() + 5
+        while _alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not _alive(pid)
+        assert is_lease_held_anywhere(app_id, service_id) is False
+    finally:
+        for w in (owner, provisioner):
+            w.forget_all_for(app_id)
+
+
+def test_manual_start_replaces_a_stale_process_held_by_another_worker(tmp_path):
+    """The already-leaked state: a sibling worker's process runs from an old
+    package dir (the update renamed/deleted it) and its lease is live, so
+    ``start``/``restart`` on any other worker used to be refused for good —
+    ``restart`` reported "running" without replacing anything."""
+    app_id, service_id = f"svc-{uuid.uuid4().hex[:8]}", "worker"
+    cmd = _unique_sleep()
+    old_dir, new_dir = tmp_path / "old", tmp_path / "new"
+    old_dir.mkdir()
+    new_dir.mkdir()
+    owner, other = ServiceSupervisor(), ServiceSupervisor()
+    owner.register(app_id, service_id, cmd, str(old_dir), autostart=False)
+    other.register(app_id, service_id, cmd, str(new_dir), autostart=False)
+    try:
+        stale_pid = owner.start(app_id, service_id)["pid"]
+        assert stale_pid and _alive(stale_pid)
+        old_dir.rmdir()  # what an app update does to the old install
+
+        status = other.restart(app_id, service_id)
+
+        assert status["running"] is True
+        assert status["pid"] and status["pid"] != stale_pid
+        assert not _alive(stale_pid)
+        assert os.path.realpath(f"/proc/{status['pid']}/cwd") == os.path.realpath(new_dir)
+    finally:
+        for w in (other, owner):
+            w.stop(app_id, service_id)
+        assert is_lease_held_anywhere(app_id, service_id) is False
+
+
+def test_manual_start_never_touches_a_peer_running_the_current_package_dir(tmp_path):
+    app_id, service_id = f"svc-{uuid.uuid4().hex[:8]}", "worker"
+    cmd = _unique_sleep()
+    owner, other = ServiceSupervisor(), ServiceSupervisor()
+    for w in (owner, other):
+        w.register(app_id, service_id, cmd, str(tmp_path), autostart=False)
+    try:
+        pid = owner.start(app_id, service_id)["pid"]
+        status = other.restart(app_id, service_id)
+        assert status["running"] is True and status.get("pid") is None
+        assert _alive(pid)
+        assert owner.status(app_id, service_id)["pid"] == pid
+    finally:
+        for w in (other, owner):
+            w.stop(app_id, service_id)

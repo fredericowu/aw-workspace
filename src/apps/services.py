@@ -92,6 +92,10 @@ _GIVE_UP_AFTER = 5
 _LEASE_RETRY_S = 5.0
 _LEASE_RETRY_ATTEMPTS = 12
 
+#: How long a manual start waits for a just-killed stale holder's lease to be
+#: released by its owner's reader thread.
+_STALE_LEASE_WAIT_S = 10.0
+
 #: Substrings that identify the one crash class a respawn can never win:
 #: something else already holds the port. After a core-process-only restart
 #: that something is usually this very service, orphaned (``start_new_session
@@ -234,7 +238,18 @@ class ServiceSupervisor:
         # subprocess that collides on the service's port with the one
         # already running elsewhere.
         lease = ServiceLease(app_id, service_id)
-        if not lease.acquire():
+        acquired = lease.acquire()
+        if not acquired and manual and self._reap_stale_holder(svc):
+            # A deliberate start/restart found a lease held by a process
+            # running code from a package dir that is gone or differs (an app
+            # update whose owning worker never stopped it). It was just
+            # killed; its owner's reader thread releases the lease as the
+            # process exits, so wait for that rather than declining.
+            deadline = time.monotonic() + _STALE_LEASE_WAIT_S
+            while not acquired and time.monotonic() < deadline:
+                time.sleep(0.1)
+                acquired = lease.acquire()
+        if not acquired:
             log.warning(
                 "apps: service %s/%s is already owned by another worker — refusing to "
                 "spawn a duplicate subprocess that would collide on its port",
@@ -585,6 +600,55 @@ class ServiceSupervisor:
                 svc.app_id, svc.service_id, entry)
             self._terminate_pid(entry)
 
+    def _reap_stale_holder(self, svc: _Service) -> bool:
+        """SIGTERM this service's process when a SIBLING worker holds it but
+        its cwd is a package dir that has been deleted (an app update removed the
+        install it was started from). True if something was killed.
+
+        The case ``_reap_orphan`` cannot see: the process is not an orphan
+        (its parent is a live core worker) and its lease is live (that
+        worker's heartbeat is still renewing it), so ``start()`` is refused
+        forever and a restart relayed to the "owner" finds no registered
+        service. Same exact-argv + session-leader proof as ``_reap_orphan``,
+        with the parent required to be this worker or one of its siblings
+        (same grandparent), and a cwd the kernel reports as deleted — a
+        process running a live package dir is never touched.
+        """
+        argv = shlex.split(svc.start)
+        want_cwd = os.path.realpath(svc.package_dir)
+        own_pid = os.getpid()
+        master = os.getppid()
+        killed = False
+        for entry in self._candidate_pids():
+            if entry == own_pid:
+                continue
+            try:
+                with open(f"/proc/{entry}/cmdline", "rb") as f:
+                    parts = [p.decode() for p in f.read().split(b"\0") if p]
+                if parts != argv:
+                    continue
+                # Only a cwd the kernel reports as deleted proves the install
+                # it runs from is gone. "Differs from ours" alone would also
+                # match an unrelated service sharing the same argv.
+                if not os.readlink(f"/proc/{entry}/cwd").endswith(" (deleted)"):
+                    continue
+                if os.getsid(entry) != entry:
+                    continue
+                parent = self._ppid(entry)
+                if parent != own_pid and (parent <= 1 or self._ppid(parent) != master):
+                    continue
+            except (OSError, ProcessLookupError, UnicodeDecodeError):
+                continue
+            log.warning(
+                "apps: replacing a stale %s/%s (pid=%s) — same command line, its "
+                "own session leader, child of a core worker, but its working "
+                "directory has been deleted (an app update left it behind); "
+                "replacing it with the install at %s",
+                svc.app_id, svc.service_id, entry, want_cwd)
+            self._terminate_pid(entry)
+            killed = True
+        return killed
+
     @staticmethod
     def _ppid(pid: int) -> int:
         """Parent pid, read from ``/proc/<pid>/status`` rather than ``stat``
@@ -757,7 +821,7 @@ class ServiceSupervisor:
         """Drop every registration for an app WITHOUT stopping anything (W3).
 
         The counterpart to :meth:`stop_all_for` for a worker that is merely
-        detaching. A managed service is a real ``subprocess.Popen`` plus a
+        detaching. It still stops a process THIS worker spawned itself. A managed service is a real ``subprocess.Popen`` plus a
         reader thread living in exactly ONE process — the worker that
         provisioned it — so a worker that never spawned it has nothing to
         signal, and calling ``stop`` here would at best be a no-op and at
@@ -766,6 +830,19 @@ class ServiceSupervisor:
         process to its owner. See src/apps/lifecycle.py.
         """
         for key in [k for k in self._services if k[0] == app_id]:
+            existing = self._services.get(key)
+            if existing is not None and existing.proc is not None \
+                    and existing.proc.poll() is None:
+                # THIS worker spawned a live process for it: the "owner" the
+                # docstring leaves it to is us, and nobody else will ever
+                # stop it (the provisioning worker has no handle on it). Left
+                # alone it keeps serving the old install with its lease live,
+                # which refuses every later start. Stop our own child.
+                try:
+                    self.stop(*key)
+                except Exception:
+                    log.exception("apps: failed to stop locally-owned service "
+                                  "%s/%s on detach", *key)
             svc = self._services.pop(key, None)
             # A detaching worker leaves the PROCESS to its owner but must not
             # leave a timer behind that would fire into a service it no
