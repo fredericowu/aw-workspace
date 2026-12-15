@@ -324,6 +324,20 @@ def collect_gateway_expectations(runtime) -> dict:
             if installed_version:
                 mcp_expected_versions[name] = installed_version
 
+    # Core's own upstream (apps/_core/mcp.json, written by
+    # ``src.api.marketplace_mcp.register_core_mcp``) has no installed app, so the
+    # loop above never sees it. Without this a dead ``marketplace`` upstream would
+    # be the one gateway failure doctor could not name.
+    from src.apps.fetch import apps_root
+
+    try:
+        with open(os.path.join(apps_root(), "_core", "mcp.json"), encoding="utf-8") as f:
+            for name, spec in ((json.load(f) or {}).get("mcpServers") or {}).items():
+                if not (isinstance(spec, dict) and spec.get("enabled") is False):
+                    mcp_expected[name] = "_core"
+    except (OSError, ValueError):
+        pass
+
     return {
         "expect_tools": bool(mcp_apps),
         "expected": mcp_expected,

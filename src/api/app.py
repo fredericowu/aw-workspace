@@ -31,6 +31,7 @@ from src.api.folders import register_folder_routes
 from src.api.about import register_about_routes
 from src.api.guest_users import register_guest_user_routes
 from src.api.marketplace import reconcile_sources_on_boot, register_marketplace_ops_routes, register_marketplace_routes
+from src.api.marketplace_mcp import register_marketplace_mcp_routes
 from src.api.identity import _extract_token, decode_identity_jwt, require_identity
 from src.api.models import Setting
 from src.api.notifications import register_notification_routes
@@ -838,6 +839,7 @@ def create_app() -> FastAPI:
     # See src/api/marketplace.py.
     register_marketplace_routes(app)
     register_marketplace_ops_routes(app)
+    register_marketplace_mcp_routes(app)
 
     # POST /api/agent/sync — the HTTP face of `aw-workspace-cli agent sync`,
     # so the SPA can re-run the fan-out without a terminal. See
