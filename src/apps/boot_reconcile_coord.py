@@ -105,7 +105,7 @@ import logging
 import os
 import random
 import time
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 
 from src.apps import fs_lock
 
@@ -171,7 +171,7 @@ class BootReconcileCoordinator:
     def _is_done(self) -> bool:
         return os.path.exists(self.done_marker)
 
-    async def coordinate(self) -> bool:
+    async def coordinate(self, on_follower: Optional[Callable[[], Awaitable[None]]] = None) -> bool:
         """Returns True if THIS call must run the full reconcile itself (it
         won leadership, or every candidate leader it waited on died without
         finishing) — the caller must then call :meth:`finish` in a ``finally``
@@ -181,6 +181,7 @@ class BootReconcileCoordinator:
         """
         deadline = time.monotonic() + self.max_wait_s
         waits_past_deadline = 0
+        follower_hook_ran = False
         while True:
             if self._is_done():
                 return False
@@ -200,6 +201,17 @@ class BootReconcileCoordinator:
                     "this worker runs this boot's provisioning pass",
                     self.lock_path, os.getpid(), self.boot_id)
                 return True
+            # Someone else holds it right now: this worker is a follower of
+            # this boot. Let the caller make it useful BEFORE the (minutes-
+            # long) wait, exactly once. Best-effort: a failing hook must not
+            # change the wait/lead decision.
+            if on_follower is not None and not follower_hook_ran:
+                follower_hook_ran = True
+                try:
+                    await on_follower()
+                except Exception:
+                    logger.exception("apps: follower pre-wait hook failed")
+                continue
             # Someone else holds it right now. Loop: either the DONE marker
             # appears (they finished — next iteration catches it), or the
             # flock frees up with no marker (they died mid-pass — next

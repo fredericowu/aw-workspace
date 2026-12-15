@@ -959,3 +959,129 @@ def test_restart_in_place_with_pid_reuse_gets_a_fresh_claim(monkeypatch, tmp_pat
     results_2 = asyncio.run(fleet())
     assert [r[0] for r in results_2] == [True, False, False]
     assert results_2[0][1].boot_id != results_1[0][1].boot_id
+
+
+# --- card 4375bf3b (R2): follower early attach + 503 app_not_attached ----------
+
+
+def _early_reconciler(runtime, monkeypatch, rows):
+    from src.apps.reconciler import Reconciler
+
+    class _Mirror:
+        def list(self):
+            return [dict(r) for r in rows]
+
+    rec = Reconciler(runtime, local=_Mirror())
+    rec._fetch = lambda *a, **k: pytest.fail("early attach fetched from the network")
+    monkeypatch.setattr(type(rec.cloud), "configured", property(lambda self: False))
+    return rec
+
+
+def _row(pkg, version):
+    return {"app_id": "w3app", "version": version, "package_dir": pkg,
+            "granted_permissions": ["routes:register", "commands:install",
+                                    "service:manage"],
+            "config": {}, "signed": False}
+
+
+def test_early_attach_serves_an_installed_current_app_without_provisioning(
+        runtime, tmp_path, monkeypatch):
+    fx = _Effects()
+    fx.wire(runtime, monkeypatch)
+    pkg = _pkg(tmp_path, version="1.0.0")
+    rec = _early_reconciler(runtime, monkeypatch, [_row(pkg, "1.0.0")])
+
+    result = asyncio.run(rec.attach_current_in_process())
+
+    assert result["attached"] == ["w3app"] and result["skipped"] == [], result
+    assert runtime.is_loaded("w3app")
+    assert fx.shared_total == 0, f"early attach reached a shared side effect: {vars(fx)}"
+
+
+def test_early_attach_skips_an_app_the_leader_is_upgrading(runtime, tmp_path, monkeypatch):
+    """Mirror already says 2.0.0 (or the dir is half-written): do not attach."""
+    fx = _Effects()
+    fx.wire(runtime, monkeypatch)
+    pkg = _pkg(tmp_path, version="1.0.0")
+    rec = _early_reconciler(runtime, monkeypatch, [_row(pkg, "2.0.0")])
+
+    result = asyncio.run(rec.attach_current_in_process())
+    assert result["attached"] == [] and result["skipped"] == ["w3app"], result
+    assert not runtime.is_loaded("w3app")
+
+    # a package dir with no readable manifest (half-written) is skipped too
+    (tmp_path / "w3app" / "aw-app.json").unlink() if (tmp_path / "w3app" / "aw-app.json").exists() else None
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    rec2 = _early_reconciler(runtime, monkeypatch, [_row(str(broken), "1.0.0")])
+    assert asyncio.run(rec2.attach_current_in_process())["skipped"] == ["w3app"]
+
+
+def test_coordinator_runs_follower_hook_once_before_waiting(tmp_path):
+    from src.apps import fs_lock
+    from src.apps.boot_reconcile_coord import BootReconcileCoordinator
+
+    lock_dir = str(tmp_path / "locks")
+    leader = BootReconcileCoordinator("b", lock_dir=lock_dir)
+    assert asyncio.run(leader.coordinate()) is True
+    follower = BootReconcileCoordinator("b", lock_dir=lock_dir, max_wait_s=5,
+                                        poll_interval=0.01)
+    calls: list[str] = []
+
+    async def hook():
+        calls.append("hook")
+
+    async def run():
+        task = asyncio.ensure_future(follower.coordinate(hook))
+        await asyncio.sleep(0.2)
+        assert calls == ["hook"], "hook must run once, while the leader still holds the lock"
+        assert not task.done(), "the follower must still be waiting for the leader"
+        await leader.finish()
+        return await asyncio.wait_for(task, 5)
+
+    assert asyncio.run(run()) is False
+    assert calls == ["hook"]
+    # the leader never runs the hook
+    solo = BootReconcileCoordinator("c", lock_dir=lock_dir)
+    assert asyncio.run(solo.coordinate(hook)) is True and calls == ["hook"]
+
+
+def test_not_attached_app_answers_503_unknown_app_stays_404(tmp_path, monkeypatch):
+    from starlette.testclient import TestClient
+
+    from fastapi import FastAPI
+    from starlette.exceptions import HTTPException as StarletteHTTPException
+
+    from src.api.app import _http_exception_handler
+
+    app = FastAPI()
+    app.add_exception_handler(StarletteHTTPException, _http_exception_handler)
+
+    class _RT:
+        def is_loaded(self, a):
+            return a == "loaded"
+
+    class _Local:
+        def list(self):
+            return [{"app_id": "pending"}, {"app_id": "loaded"}]
+
+    class _Rec:
+        local = _Local()
+
+    app.state.app_runtime = _RT()
+    app.state.app_reconciler = _Rec()
+    app.state.boot_phase = "follower_waiting_for_leader"
+    c = TestClient(app, raise_server_exceptions=False)
+
+    r = c.get("/api/apps/pending/status")
+    assert r.status_code == 503, r.text
+    assert r.json() == {"detail": "app_not_attached", "app_id": "pending",
+                        "boot_phase": "follower_waiting_for_leader"}
+    assert r.headers["retry-after"]
+
+    h = c.get("/status", headers={"host": "pending.app.aw.example.com"})
+    assert h.status_code == 503 and h.json()["app_id"] == "pending"
+
+    assert c.get("/api/apps/nope/status").status_code == 404
+    assert c.get("/api/apps/loaded/zzz").status_code == 404  # attached: normal 404
+    assert c.get("/definitely/not/a/route").status_code == 404

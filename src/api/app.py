@@ -16,9 +16,11 @@ from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.datastructures import Headers
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 if TYPE_CHECKING:
     from src.apps.boot_reconcile_coord import BootReconcileCoordinator
@@ -47,10 +49,58 @@ from src.api.workspace_api_key import (
 )
 from src.api.workspace_url import publish_workspace_api_url
 from src.apps.degradations import health_report_cached
-from src.apps.routes import (attach_on_boot, reconcile_on_boot,
-                             register_apps_routes)
+from src.apps.routes import (attach_on_boot, early_attach_on_boot,
+                             reconcile_on_boot, register_apps_routes)
 
 log = logging.getLogger(__name__)
+
+_APP_PATH_RE = re.compile(r"^/api/apps/([^/]+)(?:/|$)")
+NOT_ATTACHED_RETRY_AFTER_S = 5
+
+
+async def _http_exception_handler(request: Request, exc: StarletteHTTPException):
+    if exc.status_code == 404 and exc.detail == "Not Found":
+        resp = await _not_attached_response(request)
+        if resp is not None:
+            return resp
+    return await http_exception_handler(request, exc)
+
+
+def _requested_app_id(request: Request) -> str | None:
+    """The app a request addresses: ``/api/apps/<id>/...`` or host ``<id>.app.*``."""
+    m = _APP_PATH_RE.match(request.url.path)
+    if m:
+        return m.group(1)
+    host = (request.headers.get("host") or "").split(":")[0]
+    if ".app." in host:
+        return host.split(".app.", 1)[0] or None
+    return None
+
+
+async def _not_attached_response(request: Request) -> JSONResponse | None:
+    """503 ``app_not_attached`` when the 404 is for an app that is installed in
+    the shared mirror but not attached on THIS worker (boot in progress);
+    ``None`` for everything else (unknown app, loaded app, non-app path), which
+    keeps its normal 404. Lives on the not-found path rather than as a
+    catch-all route: app mounts are appended to the router after boot, so a
+    boot-time catch-all would shadow them."""
+    app_id = _requested_app_id(request)
+    state = request.app.state
+    runtime = getattr(state, "app_runtime", None)
+    reconciler = getattr(state, "app_reconciler", None)
+    if not app_id or runtime is None or reconciler is None or runtime.is_loaded(app_id):
+        return None
+    try:
+        rows = await asyncio.to_thread(reconciler.local.list)
+    except Exception:  # noqa: BLE001 — cannot tell: stay a plain 404
+        return None
+    if not any(r.get("app_id") == app_id for r in rows):
+        return None
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "app_not_attached", "app_id": app_id,
+                 "boot_phase": getattr(state, "boot_phase", "unknown")},
+        headers={"Retry-After": str(NOT_ATTACHED_RETRY_AFTER_S)})
 
 #: Lock D: whoever holds ``<AW_WORKSPACE_HOME>/locks/watchdog-leader.lock``
 #: runs this workspace's periodic watchdog tasks. Named here because the
@@ -256,7 +306,9 @@ def _write_setting(key: str, value: dict) -> None:
         session.commit()
 
 
-async def _is_boot_provisioner() -> tuple[bool, BootReconcileCoordinator | None]:
+async def _is_boot_provisioner(
+    on_follower=None,
+) -> tuple[bool, BootReconcileCoordinator | None]:
     """W3/W4: does THIS worker run the side-effecting boot reconcile?
 
     1. **At ``AW_WORKSPACE_WORKERS<=1`` — always yes**, without consulting
@@ -309,7 +361,7 @@ async def _is_boot_provisioner() -> tuple[bool, BootReconcileCoordinator | None]
 
     coordinator = BootReconcileCoordinator(boot_info.boot_id())
     try:
-        leading = await coordinator.coordinate()
+        leading = await coordinator.coordinate(on_follower)
     except Exception:
         log.exception("apps: could not coordinate the boot reconcile (the lock "
                       "directory is unusable?) — this worker will run its own")
@@ -342,18 +394,34 @@ async def _boot_reconcile_and_sync(app: FastAPI) -> None:
     ``_is_boot_provisioner`` and ``boot_reconcile_coord`` for the incident
     this closes. No heartbeat: the held fd is the liveness proof.
     """
-    provisioner, coordinator = await _is_boot_provisioner()
-
-    if provisioner:
-        try:
-            await reconcile_on_boot(app)
-        finally:
-            if coordinator is not None:
-                await coordinator.finish()
-    else:
+    async def _early_attach() -> None:
+        # Follower only, and BEFORE the wait for the leader's done marker:
+        # serve what is already installed and current now, instead of
+        # answering 404 for every app route for the whole leader pass.
+        app.state.boot_phase = "follower_early_attach"
         log.info("apps: another worker is running this boot's app reconcile — "
-                 "attaching to what is already installed instead")
-        await attach_on_boot(app)
+                 "attaching what is already installed and current before waiting")
+        await early_attach_on_boot(app)
+        app.state.boot_phase = "follower_waiting_for_leader"
+
+    app.state.boot_phase = "coordinating"
+    provisioner, coordinator = await _is_boot_provisioner(_early_attach)
+
+    try:
+        if provisioner:
+            app.state.boot_phase = "provisioning"
+            try:
+                await reconcile_on_boot(app)
+            finally:
+                if coordinator is not None:
+                    await coordinator.finish()
+        else:
+            app.state.boot_phase = "follower_attaching"
+            log.info("apps: the leader finished this boot's app reconcile — "
+                     "converging to what it left on disk")
+            await attach_on_boot(app)
+    finally:
+        app.state.boot_phase = "ready"
     # AFTER reconcile: an app's activate() copies its contributes.skills
     # into skills/ (AppRuntime._register_skills), so syncing earlier would
     # mirror a skills/ tree that's about to change.
@@ -594,6 +662,7 @@ def create_app() -> FastAPI:
             log.exception("lifespan: terminal manager cleanup raised during shutdown")
 
     app = FastAPI(title="aw-workspace", version="0.1.0", lifespan=lifespan)
+    app.add_exception_handler(StarletteHTTPException, _http_exception_handler)
 
     # This process's own OTel graph (logs + traces to whatever Observability
     # currently resolves to) — unconditional and BEFORE add_middleware:
