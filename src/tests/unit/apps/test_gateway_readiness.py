@@ -89,6 +89,7 @@ def test_unreachable_is_not_ready(monkeypatch):
 
 
 def test_gateway_readiness_collects_expectations_from_disk(monkeypatch, tmp_path):
+    monkeypatch.setenv("AW_APPS_ROOT", str(tmp_path / "no-apps-root"))
     pkg = tmp_path / "demo"; pkg.mkdir()
     (pkg / "mcp.json").write_text('{"mcpServers": {"svc": {}, "off": {"enabled": false}}}')
     (pkg / "aw-app.json").write_text('{"version": "1.2.3"}')

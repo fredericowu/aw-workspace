@@ -2318,6 +2318,13 @@ async def reconcile_on_boot(app: FastAPI) -> None:
     # would be worse — a boot-race failure feeds its exponential backoff
     # (min(interval * 2**n, 1800s)), pushing the retry out to 10 minutes,
     # i.e. later than doing nothing.
+    # Core's own marketplace MCP upstream (apps/_core/mcp.json), written BEFORE
+    # the reload so this boot's reload already sees it. Skips an unchanged file.
+    # Not under pytest: the boot-path tests run against the REAL apps root, and a
+    # stray ``_core/mcp.json`` there points the live gateway at a dead endpoint.
+    if "PYTEST_CURRENT_TEST" not in os.environ:
+        from src.api.marketplace_mcp import register_core_mcp
+        register_core_mcp()
     asyncio.ensure_future(_reload_mcp_gateway(app.state.app_runtime, attempts=20))
     # Safety net under the install/uninstall/config-save reload hooks and the
     # boot reload above.

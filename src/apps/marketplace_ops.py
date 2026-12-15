@@ -36,6 +36,7 @@ from src.api.db import get_session
 from src.api.models import MarketplaceOperation
 from src.apps import catalog as catalog_mod
 from src.apps.manifest import ManifestError
+from src.apps.reconciler import AppSpec, Reconciler
 
 log = logging.getLogger(__name__)
 
@@ -136,8 +137,6 @@ def _required_dep_ids(entry: dict) -> list[str]:
 def _dependents(runtime, app_id: str) -> list[str]:
     """Installed apps that require ``app_id``, from LOADED manifests only (an
     app that failed to load has no manifest to read, so it is not listed)."""
-    from src.apps.reconciler import Reconciler
-
     out = []
     for slug in runtime.loaded_slugs():
         loaded = runtime.get(slug)
@@ -188,7 +187,7 @@ def _is_sideloaded(loaded) -> bool:
 
 
 def plan(action: str, app_id: str, *, runtime, catalog: dict | None = None,
-         check_manifest: bool = True) -> dict[str, Any]:
+         check_manifest: bool = True, with_token: bool = True) -> dict[str, Any]:
     """Pure plan for ``install`` / ``update`` of ``app_id``. Blocking (may fetch
     the target manifest): call via ``asyncio.to_thread`` / ``anyio``."""
     if action not in ACTIONS:
@@ -236,7 +235,7 @@ def plan(action: str, app_id: str, *, runtime, catalog: dict | None = None,
 
     deps_to_install = [d for d in _required_dep_ids(entry or {}) if not runtime.is_loaded(d)]
     token = expires_at = None
-    if not refusals:
+    if not refusals and with_token:
         token, expires_at = sign_plan(action, app_id, from_version, to_version)
     return {
         "action": action,
@@ -470,8 +469,6 @@ def start_update(slug: str, loaded, *, runtime, reconciler, jobs,
                  approved_version: str | None = None):
     """Start the background update job (body moved verbatim from
     ``POST /api/apps/{slug}/update``). Returns the :class:`InstallJob`."""
-    from src.apps.reconciler import AppSpec
-
     job = jobs.start(slug)
     expected_version = ""
 
