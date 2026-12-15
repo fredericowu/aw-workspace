@@ -92,6 +92,10 @@ _GIVE_UP_AFTER = 5
 _LEASE_RETRY_S = 5.0
 _LEASE_RETRY_ATTEMPTS = 12
 
+#: How long a manual start waits for a just-killed stale holder's lease to be
+#: released by its owner's reader thread.
+_STALE_LEASE_WAIT_S = 10.0
+
 #: Substrings that identify the one crash class a respawn can never win:
 #: something else already holds the port. After a core-process-only restart
 #: that something is usually this very service, orphaned (``start_new_session
@@ -234,7 +238,18 @@ class ServiceSupervisor:
         # subprocess that collides on the service's port with the one
         # already running elsewhere.
         lease = ServiceLease(app_id, service_id)
-        if not lease.acquire():
+        acquired = lease.acquire()
+        if not acquired and manual and self._reap_stale_holder(svc):
+            # A deliberate start/restart found a lease held by a process
+            # running code from a package dir that is gone or differs (an app
+            # update whose owning worker never stopped it). It was just
+            # killed; its owner's reader thread releases the lease as the
+            # process exits, so wait for that rather than declining.
+            deadline = time.monotonic() + _STALE_LEASE_WAIT_S
+            while not acquired and time.monotonic() < deadline:
+                time.sleep(0.1)
+                acquired = lease.acquire()
+        if not acquired:
             log.warning(
                 "apps: service %s/%s is already owned by another worker — refusing to "
                 "spawn a duplicate subprocess that would collide on its port",
@@ -255,11 +270,18 @@ class ServiceSupervisor:
         # guaranteed to lose to a bind collision.
         self._reap_orphan(svc)
 
+        if not self._still_active(svc):
+            lease.release()
+            raise ServiceError(
+                f"service {service_id!r} was detached or stopped for {app_id!r} "
+                "while its start was waiting; not spawning")
+
         svc.lease = lease
         svc.log_lines.clear()
         svc.last_exit_code = None
         svc.proc = subprocess.Popen(
             shlex.split(svc.start), cwd=svc.package_dir,
+            env={**os.environ, "AW_SERVICE_KEY": f"{app_id}/{service_id}"},
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, bufsize=1,
             start_new_session=True,  # own process group so stop kills children
@@ -268,6 +290,13 @@ class ServiceSupervisor:
             svc.last_spawn_monotonic = time.monotonic()
             svc.state = STATE_RUNNING
         log.info("apps: started service %s/%s pid=%s", app_id, service_id, svc.proc.pid)
+        if not self._still_active(svc):
+            # A detach (forget_all_for) or stop landed between the check above
+            # and the spawn: nobody will ever stop this process, so do it here.
+            self._kill_detached(svc)
+            raise ServiceError(
+                f"service {service_id!r} was detached or stopped for {app_id!r} "
+                "during its start; the new process was stopped")
 
         def _pump(proc: subprocess.Popen, buf: deque[str], own_lease: ServiceLease) -> None:
             try:
@@ -332,6 +361,29 @@ class ServiceSupervisor:
         )
         svc._reader_thread.start()
         return self.status(app_id, service_id)
+
+    def _still_active(self, svc: _Service) -> bool:
+        """Is ``svc`` still the registered entry, and still wanted running?"""
+        with svc.lock:
+            return (self._services.get(svc.key) is svc
+                    and svc.desired == DESIRED_RUNNING)
+
+    def _kill_detached(self, svc: _Service) -> None:
+        proc = svc.proc
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                proc.terminate()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5.0)
+        if svc.lease is not None:
+            svc.lease.release()
+            svc.lease = None
+        svc.proc = None
 
     # ------------------------------------------------------------------
     # Restart loop (design §B.2)
@@ -585,6 +637,82 @@ class ServiceSupervisor:
                 svc.app_id, svc.service_id, entry)
             self._terminate_pid(entry)
 
+    def _reap_stale_holder(self, svc: _Service) -> bool:
+        """SIGTERM this service's process when a SIBLING worker holds it but
+        its cwd is a package dir that has been deleted (an app update removed the
+        install it was started from). True if something was killed.
+
+        The case ``_reap_orphan`` cannot see: the process is not an orphan
+        (its parent is a live core worker) and its lease is live (that
+        worker's heartbeat is still renewing it), so ``start()`` is refused
+        forever and a restart relayed to the "owner" finds no registered
+        service. Same exact-argv + session-leader proof as ``_reap_orphan``,
+        with the parent required to be this worker or one of its siblings
+        (same grandparent), and a cwd the kernel reports as deleted — a
+        process running a live package dir is never touched.
+        """
+        argv = shlex.split(svc.start)
+        want_cwd = os.path.realpath(svc.package_dir)
+        own_pid = os.getpid()
+        master = os.getppid()
+        killed = False
+        for entry in self._candidate_pids():
+            if entry == own_pid:
+                continue
+            try:
+                with open(f"/proc/{entry}/cmdline", "rb") as f:
+                    parts = [p.decode() for p in f.read().split(b"\0") if p]
+                if parts != argv:
+                    continue
+                # Only a cwd the kernel reports as deleted proves the install
+                # it runs from is gone. "Differs from ours" alone would also
+                # match an unrelated service sharing the same argv.
+                cwd_link = os.readlink(f"/proc/{entry}/cwd")
+                if not cwd_link.endswith(" (deleted)"):
+                    continue
+                if not self._belongs_to(svc, entry, cwd_link[:-len(" (deleted)")]):
+                    continue
+                if os.getsid(entry) != entry:
+                    continue
+                parent = self._ppid(entry)
+                if parent != own_pid and (parent <= 1 or self._ppid(parent) != master):
+                    continue
+            except (OSError, ProcessLookupError, UnicodeDecodeError):
+                continue
+            log.warning(
+                "apps: replacing a stale %s/%s (pid=%s) — same command line, its "
+                "own session leader, child of a core worker, but its working "
+                "directory has been deleted (an app update left it behind); "
+                "replacing it with the install at %s",
+                svc.app_id, svc.service_id, entry, want_cwd)
+            self._terminate_pid(entry)
+            killed = True
+        return killed
+
+    @staticmethod
+    def _belongs_to(svc: _Service, pid: int, old_cwd: str) -> bool:
+        """Positive evidence that ``pid`` is THIS app's service, not another
+        app's process that happens to share the command line.
+
+        Two independent proofs, either suffices; a contradicting one vetoes:
+        the spawn-time env marker (``AW_SERVICE_KEY=<app>/<service>``, set by
+        ``start()``), or — for a process started before the marker existed —
+        a deleted cwd that is this service's own package dir under a sibling
+        name (``<pkg>`` or ``<pkg>.<suffix>``, e.g. ``the-aw-office.old``).
+        """
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                for item in f.read().split(b"\0"):
+                    if item.startswith(b"AW_SERVICE_KEY="):
+                        return item[len(b"AW_SERVICE_KEY="):].decode() == \
+                            f"{svc.app_id}/{svc.service_id}"
+        except (OSError, UnicodeDecodeError):
+            return False
+        want = os.path.realpath(svc.package_dir)
+        return (os.path.dirname(old_cwd) == os.path.dirname(want)
+                and (old_cwd == want
+                     or os.path.basename(old_cwd).startswith(os.path.basename(want) + ".")))
+
     @staticmethod
     def _ppid(pid: int) -> int:
         """Parent pid, read from ``/proc/<pid>/status`` rather than ``stat``
@@ -757,7 +885,7 @@ class ServiceSupervisor:
         """Drop every registration for an app WITHOUT stopping anything (W3).
 
         The counterpart to :meth:`stop_all_for` for a worker that is merely
-        detaching. A managed service is a real ``subprocess.Popen`` plus a
+        detaching. It still stops a process THIS worker spawned itself. A managed service is a real ``subprocess.Popen`` plus a
         reader thread living in exactly ONE process — the worker that
         provisioned it — so a worker that never spawned it has nothing to
         signal, and calling ``stop`` here would at best be a no-op and at
@@ -766,6 +894,19 @@ class ServiceSupervisor:
         process to its owner. See src/apps/lifecycle.py.
         """
         for key in [k for k in self._services if k[0] == app_id]:
+            existing = self._services.get(key)
+            if existing is not None and existing.proc is not None \
+                    and existing.proc.poll() is None:
+                # THIS worker spawned a live process for it: the "owner" the
+                # docstring leaves it to is us, and nobody else will ever
+                # stop it (the provisioning worker has no handle on it). Left
+                # alone it keeps serving the old install with its lease live,
+                # which refuses every later start. Stop our own child.
+                try:
+                    self.stop(*key)
+                except Exception:
+                    log.exception("apps: failed to stop locally-owned service "
+                                  "%s/%s on detach", *key)
             svc = self._services.pop(key, None)
             # A detaching worker leaves the PROCESS to its owner but must not
             # leave a timer behind that would fire into a service it no

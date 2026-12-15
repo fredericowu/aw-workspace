@@ -1482,7 +1482,7 @@ class AppRuntime:
                 await asyncio.to_thread(self.services.stop_all_for, slug)
             else:
                 self.containers.forget_all_for(slug)
-                self.services.forget_all_for(slug)
+                await asyncio.to_thread(self.services.forget_all_for, slug)
             self.commands.forget_system_clis_for(slug)
             self.journal.clear_app(slug)
             return
@@ -1637,7 +1637,7 @@ class AppRuntime:
             if provision:
                 await asyncio.to_thread(self.services.stop_all_for, loaded.manifest.id)
             else:
-                self.services.forget_all_for(loaded.manifest.id)
+                await asyncio.to_thread(self.services.forget_all_for, loaded.manifest.id)
         elif kind == "container:register":
             # The container is external to every worker, so exactly one
             # `podman stop` is both necessary and sufficient; the per-process
