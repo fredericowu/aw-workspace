@@ -2341,6 +2341,25 @@ async def reconcile_on_boot(app: FastAPI) -> None:
     ensure_export_state(app.state.app_runtime)
 
 
+async def early_attach_on_boot(app: FastAPI) -> None:
+    """A follower's pre-wait attach: start serving every installed app whose
+    on-disk version already equals the mirror's, BEFORE waiting minutes for
+    the leader's pass. Attach-only (see ``Reconciler.attach_current_in_process``);
+    a follower still never starts a provisioning pass. Never raises. Bounded by
+    its own ``_BOOT_RECONCILE_TIMEOUT`` budget, separate from the post-wait
+    ``attach_on_boot`` one."""
+    reconciler: Reconciler = app.state.app_reconciler
+    try:
+        result = await asyncio.wait_for(reconciler.attach_current_in_process(),
+                                        timeout=_BOOT_RECONCILE_TIMEOUT)
+        log.info("apps: early boot attach: attached=%d skipped=%s errors=%d",
+                 len(result["attached"]), result["skipped"], len(result["errors"]))
+    except asyncio.TimeoutError:
+        log.error("apps: early boot attach exceeded %ss", _BOOT_RECONCILE_TIMEOUT)
+    except Exception:
+        log.exception("apps: early boot attach failed")
+
+
 async def attach_on_boot(app: FastAPI) -> None:
     """W3: boot for a worker that is NOT running this boot's reconcile.
 

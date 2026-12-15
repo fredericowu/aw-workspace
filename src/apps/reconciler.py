@@ -615,6 +615,63 @@ class Reconciler:
                 return await self._converge_in_process()
         return await self._converge_in_process()
 
+    async def attach_current_in_process(self) -> dict[str, Any]:
+        """Follower pre-wait attach: serve what is already installed AND current.
+
+        Attach-only, never detach, never remount. An app is attached only when
+        its on-disk manifest parses and its version equals the mirror row's
+        desired version (and so does every required app dependency). A package
+        the leader is still fetching or upgrading either has no manifest yet,
+        or a different version, and is skipped: it arrives through the
+        end-of-pass ``apps:changed`` or the post-wait ``converge_in_process``.
+        Provisions nothing (the ``provision=False`` attach path).
+        """
+        if self.lifecycle is not None:
+            async with self.lifecycle.in_process_exclusive():
+                return await self._attach_current_in_process()
+        return await self._attach_current_in_process()
+
+    def _on_disk_current(self, app_id: str, rows: dict[str, dict[str, Any]],
+                         _stack: tuple[str, ...] = ()) -> bool:
+        """True when ``app_id`` (and its required app dependencies) is on disk
+        at exactly the mirror's version. Sync: reads manifests from disk."""
+        row = rows.get(app_id)
+        if row is None or app_id in _stack:
+            return False
+        package_dir = row.get("package_dir") or fetch_mod.package_dir_for(app_id)
+        try:
+            if not os.path.isdir(package_dir):
+                return False
+            manifest = load_manifest(package_dir)  # half-written dir => raises
+            if not row.get("version") or manifest.version != row["version"]:
+                return False
+            return all(self._on_disk_current(d["id"], rows, (*_stack, app_id))
+                       for d in self._required_app_dependencies(manifest))
+        except Exception:  # noqa: BLE001: unreadable/partial package: skip it
+            return False
+
+    async def _attach_current_in_process(self) -> dict[str, Any]:
+        rows = {r["app_id"]: r for r in await asyncio.to_thread(self.local.list)
+                if r.get("app_id")}
+        attached: list[str] = []
+        skipped: list[str] = []
+        errors: list[dict[str, str]] = []
+        for app_id in rows:
+            if self.runtime.is_loaded(app_id):
+                continue
+            if not await asyncio.to_thread(self._on_disk_current, app_id, rows):
+                skipped.append(app_id)
+                continue
+            try:
+                await self.attach(app_id, rows)
+                attached.append(app_id)
+            except Exception as e:  # noqa: BLE001
+                log.exception("apps: early attach failed for %s", app_id)
+                errors.append({"app_id": app_id, "action": "attach", "error": str(e)})
+        log.info("apps: early attach: attached=%d skipped=%s errors=%d",
+                 len(attached), skipped, len(errors))
+        return {"attached": attached, "skipped": skipped, "errors": errors}
+
     async def _converge_in_process(self) -> dict[str, Any]:
         rows = {r["app_id"]: r for r in await asyncio.to_thread(self.local.list)
                 if r.get("app_id")}
