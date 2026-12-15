@@ -517,12 +517,16 @@ def _refusal(code: str, message: str, status: int = 400, **extra) -> tuple[dict,
 
 
 async def apply_operation(app: FastAPI, action: str, app_id: str, plan_token: str | None,
-                          caller: dict, channel: str) -> tuple[dict, int]:
+                          caller: dict, channel: str,
+                          approved: tuple[str, str] | None = None) -> tuple[dict, int]:
     """Plan, guard and start one install/update. Shared by
     ``POST /api/marketplace/operations`` and the MCP tools so both enforce the
     same plan-token, staleness and one-active-per-app rules. Returns
     ``(payload, http status)``; every outcome, refusals included, leaves an
-    audit row."""
+    audit row. ``started`` in the payload says whether THIS call created a job
+    (False for a no-op or when another operation already owns the app).
+    ``approved`` is a ``(from_version, to_version)`` pair the caller already
+    approved (a batch plan): a re-plan that lands elsewhere is ``plan_stale``."""
     from src.apps import marketplace_ops as ops
 
     runtime, reconciler, jobs = (
@@ -538,19 +542,31 @@ async def apply_operation(app: FastAPI, action: str, app_id: str, plan_token: st
 
     is_live = ops.make_live_checker(jobs, asyncio.get_running_loop())
 
+    async def _refuse(code: str, message: str, status: int = 400, **extra):
+        await asyncio.to_thread(
+            ops.create_operation, action, app_id, requested_by=channel, plan_json=planned,
+            from_version=planned["from_version"], to_version=planned["to_version"],
+            status=ops.FAILED, caller=caller, error=f"{code}: {message}")
+        return _refusal(code, message, status, **extra)
+
+    if approved is not None and (planned["from_version"], planned["to_version"]) != approved:
+        return await _refuse("plan_stale", f"{app_id} moved from {approved[0]}->{approved[1]} to "
+                             f"{planned['from_version']}->{planned['to_version']} after the plan "
+                             "was approved; re-plan", 409)
+
     if planned["effect"] == "noop":
         op_id = await asyncio.to_thread(
             ops.create_operation, action, app_id, requested_by=channel, plan_json=planned,
             from_version=planned["from_version"], to_version=planned["to_version"],
             status=ops.NOOP, caller=caller)
-        return {"operation_id": op_id, "status": ops.NOOP}, 200
+        return {"operation_id": op_id, "status": ops.NOOP, "started": False}, 200
 
     if planned["token_required"]:
         code = ops.verify_plan_token(plan_token, action, app_id, planned["from_version"],
                                      planned["to_version"])
         if code:
-            return _refusal(code, "this plan carries hazards; run /api/marketplace/plan first "
-                            "and pass its plan_token", hazards=planned["hazards"])
+            return await _refuse(code, "this plan carries hazards; run /api/marketplace/plan "
+                                 "first and pass its plan_token", hazards=planned["hazards"])
 
     spec = None
     if action == "install":
@@ -561,7 +577,7 @@ async def apply_operation(app: FastAPI, action: str, app_id: str, plan_token: st
         catalog = await asyncio.to_thread(get_catalog, False)
         entry = ops._catalog_entry(catalog, app_id) or {}
         if (entry.get("version") or "") != planned["to_version"]:
-            return _refusal("plan_stale", "the catalog moved after the plan; re-plan", 409)
+            return await _refuse("plan_stale", "the catalog moved after the plan; re-plan", 409)
         spec = AppSpec(
             app_id=app_id, version=entry.get("version") or "", repo=entry.get("repo"),
             ref=entry.get("ref") or "HEAD", granted_permissions=[],
@@ -579,7 +595,7 @@ async def apply_operation(app: FastAPI, action: str, app_id: str, plan_token: st
             status=ops.SCHEDULED if detach else ops.RUNNING, caller=caller,
             runtime=runtime, is_live=is_live)
     except ops.OperationConflict as c:
-        return {"operation_id": c.operation_id, "status": "running"}, 202
+        return {"operation_id": c.operation_id, "status": "running", "started": False}, 202
     delay = 3.0 if detach else 0.0
     if action == "update":
         ops.start_update(app_id, runtime.get(app_id), runtime=runtime,
@@ -589,7 +605,7 @@ async def apply_operation(app: FastAPI, action: str, app_id: str, plan_token: st
         ops.start_install(spec, reconciler=reconciler, jobs=jobs, runtime=runtime,
                           operation_id=op_id, delay_s=delay)
     out = {"operation_id": op_id, "status": ops.SCHEDULED if detach else ops.RUNNING,
-           "hazards": planned["hazards"]}
+           "started": True, "hazards": planned["hazards"]}
     if detach:
         out["next"] = ("end the turn; check the operation status from a new turn and "
                        "expect to need a fresh MCP session")

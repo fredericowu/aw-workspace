@@ -171,6 +171,10 @@ def test_hazardous_plan_needs_its_token(env):
     assert dry["plan"]["token_required"] and env.state.started == []
     bad = _call(env, "update_app", {"app_id": "box", "plan_token": "1.deadbeef"})
     assert bad["error"]["code"] == "plan_token_invalid"
+    rows = sorted(_ops_rows(env), key=lambda r: r.started_at)  # both refusals are audited with the caller and code
+    assert [r.status for r in rows] == [ops.FAILED, ops.FAILED]
+    assert rows[0].error.startswith("plan_token_required") and rows[0].caller_agent == "coder"
+    assert rows[1].error.startswith("plan_token_invalid")
     ok = _call(env, "update_app", {"app_id": "box", "plan_token": dry["plan"]["plan_token"]})
     assert ok["ok"] is True and env.state.started == [("update", "box")]
 
@@ -225,3 +229,35 @@ def test_generic_settings_put_cannot_bypass_the_jwt_gate():
     assert e.value.status_code == 403
     mp.guard_protected_setting("marketplace.agent_access", {"sub": "u"})
     mp.guard_protected_setting("anything.else", {"api_key": True})
+
+
+def test_batch_refuses_a_version_the_caller_never_approved(env, monkeypatch):
+    _mode(env, "manage")
+    token = _call(env, "update_all_apps")["plan_token"]
+    moved = {"apps": [{**a, "version": "1.2.0"} if a["id"] == "weather" else a for a in CATALOG["apps"]]}
+    calls = {"n": 0}
+
+    def catalog(force=False):
+        # 1st read = the batch re-plan that the token is verified against;
+        # every later read (per-app plans) sees a catalog that has moved on.
+        calls["n"] += 1
+        return CATALOG if calls["n"] == 1 else moved
+
+    monkeypatch.setattr("src.apps.catalog.get_catalog", catalog)
+    out = _call(env, "update_all_apps", {"plan_token": token})
+    ws = [f for f in out["failed"] if f["app_id"] == "weather"]
+    assert ws and ws[0]["error"]["code"] == "plan_stale"
+    assert ("update", "weather") not in env.state.started
+    assert any(r.error and r.error.startswith("plan_stale") for r in _ops_rows(env))
+
+
+def test_conflicting_operation_is_not_attributed_to_the_new_caller(env, monkeypatch):
+    _mode(env, "manage")
+
+    def conflict(*a, **k):
+        raise ops.OperationConflict("already-running")
+
+    monkeypatch.setattr(ops, "create_operation", conflict)
+    out = _call(env, "update_app", {"app_id": "weather"})
+    assert out["started"] is False and out["operation_id"] == "already-running"
+    assert env.state.started == [] and env.state.notification_mgr.sent == []

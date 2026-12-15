@@ -377,7 +377,7 @@ async def _mutate(app: FastAPI, name: str, args: dict, headers) -> dict:
         planned = await asyncio.to_thread(ops.plan, action, app_id, runtime=runtime)
         return {"ok": not planned["refusals"], "plan": planned}
     payload, status = await mp.apply_operation(app, action, app_id, token, caller, "mcp")
-    if status in (200, 202) and payload.get("status") not in (ops.NOOP,):
+    if status in (200, 202) and payload.get("started"):
         await asyncio.to_thread(
             _notify, app, "info", f"Marketplace: {action} {app_id}",
             f"{_who(caller)} started {action} of {app_id} (operation {payload.get('operation_id')})")
@@ -404,22 +404,30 @@ async def _update_all(app: FastAPI, runtime, caller: dict, token: str | None, dr
         return {**refusal(code, msg + "use the one in this plan", "retry with plan_token"),
                 "plan": {k: planned[k] for k in ("updates", "skipped", "plan_token", "expires_at")
                          if k in planned}}
-    started, failed = [], []
+    started, failed, not_started = [], [], []
     for row in planned["updates"]:
-        # Each app is re-planned and guarded by apply_operation; the batch token
-        # stands in for the per-app token of non-detached hazards only.
+        # Each app is re-planned and guarded by apply_operation. The batch token
+        # approved this exact version pair, so pass it as ``approved``: a catalog
+        # that moved since is plan_stale, never silently a different target.
         per_app = ops.sign_plan("update", row["app_id"], row["from_version"], row["to_version"])[0]
         payload, status = await mp.apply_operation(
-            app, "update", row["app_id"], per_app, caller, "mcp")
-        if status in (200, 202):
+            app, "update", row["app_id"], per_app, caller, "mcp",
+            approved=(row["from_version"], row["to_version"]))
+        if status in (200, 202) and payload.get("started"):
             started.append({"app_id": row["app_id"], **{k: payload.get(k) for k in ("operation_id", "status")}})
+        elif status in (200, 202):
+            not_started.append({"app_id": row["app_id"], "operation_id": payload.get("operation_id"),
+                                "status": payload.get("status"),
+                                "reason": "already_running" if payload.get("status") == "running" else "noop"})
         else:
             failed.append({"app_id": row["app_id"], "error": payload.get("error")})
-    await asyncio.to_thread(
-        _notify, app, "info", "Marketplace: update all",
-        f"{_who(caller)} started {len(started)} app update(s)"
-        + (f", {len(failed)} refused" if failed else ""))
-    return {"ok": not failed, "started": started, "failed": failed, "skipped": planned["skipped"]}
+    if started:
+        await asyncio.to_thread(
+            _notify, app, "info", "Marketplace: update all",
+            f"{_who(caller)} started {len(started)} app update(s)"
+            + (f", {len(failed)} refused" if failed else ""))
+    return {"ok": not failed, "started": started, "not_started": not_started,
+            "failed": failed, "skipped": planned["skipped"]}
 
 
 async def dispatch_tool(app: FastAPI, name: str, args: dict, headers) -> dict:
