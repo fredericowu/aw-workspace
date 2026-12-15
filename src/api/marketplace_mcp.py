@@ -79,9 +79,47 @@ READ_TOOLS: list[dict] = [
     },
 ]
 
-#: Slice 3 appends the mutating tools here; kept separate so slice 2's list is
-#: provably read-only.
-MUTATING_TOOLS: list[dict] = []
+#: Gated on ``marketplace.agent_access = manage``. Uninstall and source
+#: add/update/delete deliberately have NO tool: they stay human-only.
+MUTATING_TOOLS: list[dict] = [
+    {
+        "name": "install_app",
+        "description": (
+            "Install a marketplace app. Needs marketplace.agent_access=manage. Starts a "
+            "background operation and returns its operation_id; poll get_app_operation. "
+            "A plan with hazards (see get_marketplace_app) is refused without plan_token: "
+            "call with dry_run=true to get the plan and its token."),
+        "inputSchema": {"type": "object", "required": ["app_id"], "properties": {
+            "app_id": {"type": "string"},
+            "dry_run": {"type": "boolean", "default": False,
+                        "description": "Return the plan and a 10 minute plan_token; change nothing."},
+            "plan_token": {"type": "string"}}},
+    },
+    {
+        "name": "update_app",
+        "description": (
+            "Update one installed marketplace app to the catalog version. Needs "
+            "marketplace.agent_access=manage. Same plan_token / dry_run rules as install_app. "
+            "Updating mcp-gateway or agents-platform-runners is detached: it returns "
+            "immediately and the session must be renewed. Never restarts core."),
+        "inputSchema": {"type": "object", "required": ["app_id"], "properties": {
+            "app_id": {"type": "string"},
+            "dry_run": {"type": "boolean", "default": False},
+            "plan_token": {"type": "string"}}},
+    },
+    {
+        "name": "update_all_apps",
+        "description": (
+            "Update every outdated, non-sideloaded installed app. Always two steps: call with "
+            "dry_run=true (or no plan_token) for the list and a plan_token, then call again "
+            "with that token. Apps that restart the gateway or the run host are skipped and "
+            "must be updated one by one with update_app."),
+        "inputSchema": {"type": "object", "properties": {
+            "dry_run": {"type": "boolean", "default": False},
+            "plan_token": {"type": "string"}}},
+    },
+]
+MUTATING_NAMES = frozenset(t["name"] for t in MUTATING_TOOLS)
 
 TOOLS_SCHEMA: list[dict] = READ_TOOLS + MUTATING_TOOLS
 
@@ -241,9 +279,159 @@ def source_test(args: dict) -> dict:
 # --- JSON-RPC ----------------------------------------------------------------
 
 
+def _plan_set_token(rows: list[dict]) -> tuple[str, str]:
+    """Version pair that binds an update-all plan token to the exact set and
+    target versions the caller was shown."""
+    import hashlib
+
+    def _h(items):
+        return hashlib.sha256("|".join(sorted(items)).encode()).hexdigest()[:24]
+    return (_h(f"{r['app_id']}:{r['from_version']}" for r in rows),
+            _h(f"{r['app_id']}:{r['to_version']}" for r in rows))
+
+
+def plan_update_all(runtime, *, with_token: bool = True) -> dict:
+    """Blocking. Which installed apps an update-all would touch, and why not the rest."""
+    from src.apps import catalog as catalog_mod
+    from src.apps import marketplace_ops as ops
+
+    catalog = catalog_mod.get_catalog(True)
+    if catalog.get("error") and not catalog.get("apps"):
+        return refusal("catalog_unavailable",
+                       f"the catalog could not be read ({catalog['error']})", "retry later")
+    todo, skipped = [], []
+    for slug in sorted(runtime.loaded_slugs()):
+        loaded = runtime.get(slug)
+        entry = ops._catalog_entry(catalog, slug)
+        if loaded is None or entry is None:
+            continue
+        if ops._is_sideloaded(loaded):
+            skipped.append({"app_id": slug, "reason": "sideloaded"})
+            continue
+        p = ops.plan("update", slug, runtime=runtime, catalog=catalog, with_token=False)
+        if p["refusals"]:
+            skipped.append({"app_id": slug, "reason": p["refusals"][0]["code"]})
+        elif p["effect"] == "noop":
+            continue
+        elif p["detach"]:
+            skipped.append({"app_id": slug, "reason": "detached_hazard",
+                            "hazards": p["hazards"], "next": f"update_app {slug} on its own"})
+        else:
+            todo.append(p)
+    out: dict[str, Any] = {
+        "ok": True, "updates": [{k: p[k] for k in ("app_id", "from_version", "to_version", "hazards")}
+                                for p in todo], "skipped": skipped}
+    if todo and with_token:
+        a, b = _plan_set_token(todo)
+        out["plan_token"], out["expires_at"] = ops.sign_plan("update_all", "*", a, b)
+    return out
+
+
+def _record_refusal(action: str, app_id: str, caller: dict, code: str, message: str) -> None:
+    from src.apps import marketplace_ops as ops
+
+    try:
+        ops.create_operation(action, app_id, requested_by="mcp", status=ops.FAILED,
+                             caller=caller, error=f"{code}: {message}")
+    except Exception:  # noqa: BLE001 — the refusal itself must still be returned
+        log.exception("marketplace mcp: could not audit refusal")
+
+
+def _notify(app: FastAPI, level: str, title: str, message: str) -> None:
+    """Best-effort: a mutation made by an agent is never silent."""
+    mgr = getattr(app.state, "notification_mgr", None)
+    if mgr is None:
+        return
+    try:
+        mgr.add_notification(message, level=level, title=title, source="marketplace")
+    except Exception:  # noqa: BLE001
+        log.exception("marketplace mcp: notification failed")
+
+
+def _who(caller: dict) -> str:
+    return caller.get("agent") or caller.get("run_id") or "an agent"
+
+
+async def _mutate(app: FastAPI, name: str, args: dict, headers) -> dict:
+    from src.api import marketplace as mp
+    from src.apps import marketplace_ops as ops
+
+    caller = mp.caller_from_headers(headers)
+    action = "update" if name == "update_all_apps" else name.removesuffix("_app")
+    mode = await asyncio.to_thread(mp.read_agent_access)
+    if mode != "manage":
+        msg = f"marketplace.agent_access is {mode!r}; {name} needs 'manage'"
+        await asyncio.to_thread(_record_refusal, action, args.get("app_id") or "*", caller,
+                                "access_denied", msg)
+        return refusal("access_denied", msg,
+                       "a signed-in user sets marketplace.agent_access in Settings; "
+                       "an agent cannot change it")
+    runtime = app.state.app_runtime
+    token = args.get("plan_token") or None
+    if name == "update_all_apps":
+        return await _update_all(app, runtime, caller, token, bool(args.get("dry_run")))
+    app_id = str(args.get("app_id") or "").strip()
+    if not app_id:
+        return refusal("bad_request", "app_id is required")
+    if args.get("dry_run"):
+        planned = await asyncio.to_thread(ops.plan, action, app_id, runtime=runtime)
+        return {"ok": not planned["refusals"], "plan": planned}
+    payload, status = await mp.apply_operation(app, action, app_id, token, caller, "mcp")
+    if status in (200, 202) and payload.get("status") not in (ops.NOOP,):
+        await asyncio.to_thread(
+            _notify, app, "info", f"Marketplace: {action} {app_id}",
+            f"{_who(caller)} started {action} of {app_id} (operation {payload.get('operation_id')})")
+    if status >= 400:
+        err = payload.get("error") or {}
+        return refusal(err.get("code", "refused"), err.get("message", "refused"),
+                       "call with dry_run=true for the plan and a plan_token"
+                       if str(err.get("code", "")).startswith("plan_token") else "")
+    return {"ok": True, **payload}
+
+
+async def _update_all(app: FastAPI, runtime, caller: dict, token: str | None, dry_run: bool) -> dict:
+    from src.api import marketplace as mp
+    from src.apps import marketplace_ops as ops
+
+    planned = await asyncio.to_thread(plan_update_all, runtime)
+    if not planned.get("ok") or dry_run or not token or not planned["updates"]:
+        return planned
+    a, b = _plan_set_token(planned["updates"])
+    code = ops.verify_plan_token(token, "update_all", "*", a, b)
+    if code:
+        msg = "the plan token does not match the current set of outdated apps, or expired; "
+        await asyncio.to_thread(_record_refusal, "update", "*", caller, code, msg)
+        return {**refusal(code, msg + "use the one in this plan", "retry with plan_token"),
+                "plan": {k: planned[k] for k in ("updates", "skipped", "plan_token", "expires_at")
+                         if k in planned}}
+    started, failed = [], []
+    for row in planned["updates"]:
+        # Each app is re-planned and guarded by apply_operation; the batch token
+        # stands in for the per-app token of non-detached hazards only.
+        per_app = ops.sign_plan("update", row["app_id"], row["from_version"], row["to_version"])[0]
+        payload, status = await mp.apply_operation(
+            app, "update", row["app_id"], per_app, caller, "mcp")
+        if status in (200, 202):
+            started.append({"app_id": row["app_id"], **{k: payload.get(k) for k in ("operation_id", "status")}})
+        else:
+            failed.append({"app_id": row["app_id"], "error": payload.get("error")})
+    await asyncio.to_thread(
+        _notify, app, "info", "Marketplace: update all",
+        f"{_who(caller)} started {len(started)} app update(s)"
+        + (f", {len(failed)} refused" if failed else ""))
+    return {"ok": not failed, "started": started, "failed": failed, "skipped": planned["skipped"]}
+
+
 async def dispatch_tool(app: FastAPI, name: str, args: dict, headers) -> dict:
     runtime = app.state.app_runtime
     jobs = app.state.app_install_jobs
+    if name in MUTATING_NAMES:
+        return await _mutate(app, name, args, headers)
+    from src.api import marketplace as mp
+
+    if name in {t["name"] for t in READ_TOOLS} and await asyncio.to_thread(mp.read_agent_access) == "off":
+        return refusal("access_denied", "marketplace.agent_access is 'off'",
+                       "a signed-in user can turn it on in Settings")
     if name == "list_marketplace_apps":
         return await asyncio.to_thread(list_apps, runtime, jobs, args)
     if name == "get_marketplace_app":

@@ -512,6 +512,128 @@ def caller_from_headers(headers) -> dict[str, str]:
             "session_id": headers.get("x-aw-caller-session-id", "")}
 
 
+def _refusal(code: str, message: str, status: int = 400, **extra) -> tuple[dict, int]:
+    return {"ok": False, "error": {"code": code, "message": message, **extra}}, status
+
+
+async def apply_operation(app: FastAPI, action: str, app_id: str, plan_token: str | None,
+                          caller: dict, channel: str) -> tuple[dict, int]:
+    """Plan, guard and start one install/update. Shared by
+    ``POST /api/marketplace/operations`` and the MCP tools so both enforce the
+    same plan-token, staleness and one-active-per-app rules. Returns
+    ``(payload, http status)``; every outcome, refusals included, leaves an
+    audit row."""
+    from src.apps import marketplace_ops as ops
+
+    runtime, reconciler, jobs = (
+        app.state.app_runtime, app.state.app_reconciler, app.state.app_install_jobs)
+    planned = await asyncio.to_thread(ops.plan, action, app_id, runtime=runtime)
+    refused = planned["refusals"]
+    if refused:
+        await asyncio.to_thread(
+            ops.create_operation, action, app_id, requested_by=channel, plan_json=planned,
+            from_version=planned["from_version"], to_version=planned["to_version"],
+            status=ops.FAILED, caller=caller, error=refused[0]["message"])
+        return {"ok": False, "error": refused[0], "refusals": refused}, 409
+
+    is_live = ops.make_live_checker(jobs, asyncio.get_running_loop())
+
+    if planned["effect"] == "noop":
+        op_id = await asyncio.to_thread(
+            ops.create_operation, action, app_id, requested_by=channel, plan_json=planned,
+            from_version=planned["from_version"], to_version=planned["to_version"],
+            status=ops.NOOP, caller=caller)
+        return {"operation_id": op_id, "status": ops.NOOP}, 200
+
+    if planned["token_required"]:
+        code = ops.verify_plan_token(plan_token, action, app_id, planned["from_version"],
+                                     planned["to_version"])
+        if code:
+            return _refusal(code, "this plan carries hazards; run /api/marketplace/plan first "
+                            "and pass its plan_token", hazards=planned["hazards"])
+
+    spec = None
+    if action == "install":
+        from src.apps.catalog import get_catalog, is_marketplace_app
+        from src.apps.reconciler import AppSpec
+        from src.apps.routes import _config_for_install
+
+        catalog = await asyncio.to_thread(get_catalog, False)
+        entry = ops._catalog_entry(catalog, app_id) or {}
+        if (entry.get("version") or "") != planned["to_version"]:
+            return _refusal("plan_stale", "the catalog moved after the plan; re-plan", 409)
+        spec = AppSpec(
+            app_id=app_id, version=entry.get("version") or "", repo=entry.get("repo"),
+            ref=entry.get("ref") or "HEAD", granted_permissions=[],
+            # Sync DB read (LocalMirror.list): off the event loop.
+            config=await asyncio.to_thread(_config_for_install, app_id, {}, runtime, reconciler),
+            signed=await asyncio.to_thread(is_marketplace_app, app_id, entry.get("repo")))
+
+    # The insert is the atomic per-app reservation (partial unique index):
+    # reserve BEFORE any job starts, so two racing requests cannot both run.
+    detach = planned["detach"]
+    try:
+        op_id = await asyncio.to_thread(
+            ops.create_operation, action, app_id, requested_by=channel, plan_json=planned,
+            from_version=planned["from_version"], to_version=planned["to_version"],
+            status=ops.SCHEDULED if detach else ops.RUNNING, caller=caller,
+            runtime=runtime, is_live=is_live)
+    except ops.OperationConflict as c:
+        return {"operation_id": c.operation_id, "status": "running"}, 202
+    delay = 3.0 if detach else 0.0
+    if action == "update":
+        ops.start_update(app_id, runtime.get(app_id), runtime=runtime,
+                         reconciler=reconciler, jobs=jobs, operation_id=op_id,
+                         delay_s=delay, approved_version=planned["to_version"])
+    else:
+        ops.start_install(spec, reconciler=reconciler, jobs=jobs, runtime=runtime,
+                          operation_id=op_id, delay_s=delay)
+    out = {"operation_id": op_id, "status": ops.SCHEDULED if detach else ops.RUNNING,
+           "hazards": planned["hazards"]}
+    if detach:
+        out["next"] = ("end the turn; check the operation status from a new turn and "
+                       "expect to need a fresh MCP session")
+    return out, 202
+
+
+# --- agent access setting -----------------------------------------------------
+
+AGENT_ACCESS_KEY = "marketplace.agent_access"
+AGENT_ACCESS_MODES = ("off", "read", "manage")
+AGENT_ACCESS_DEFAULT = "read"
+
+
+def guard_protected_setting(key: str, identity: dict) -> None:
+    """The generic ``PUT /api/settings/{key}`` must not be a side door around
+    the JWT-only agent-access route."""
+    if key == AGENT_ACCESS_KEY and identity.get("api_key"):
+        raise HTTPException(status_code=403, detail=f"{key} can only be changed by a signed-in user")
+
+
+def read_agent_access() -> str:
+    """Blocking (DB). Anything unrecognised reads as the default, never as
+    ``manage``."""
+    from src.api.models import Setting
+
+    with get_session() as session:
+        row = session.get(Setting, AGENT_ACCESS_KEY)
+    mode = (row.value or {}).get("mode") if row else None
+    return mode if mode in AGENT_ACCESS_MODES else AGENT_ACCESS_DEFAULT
+
+
+def write_agent_access(mode: str) -> None:
+    from src.api.models import Setting
+
+    with get_session() as session:
+        row = session.get(Setting, AGENT_ACCESS_KEY)
+        if row is None:
+            row = Setting(key=AGENT_ACCESS_KEY, value={"mode": mode})
+        else:
+            row.value = {"mode": mode}
+        session.add(row)
+        session.commit()
+
+
 def register_marketplace_ops_routes(app: FastAPI) -> None:
     """Mount ``/api/marketplace/plan`` and ``/api/marketplace/operations*``.
 
@@ -556,82 +678,11 @@ def register_marketplace_ops_routes(app: FastAPI) -> None:
         if err:
             return err
         action, app_id = parsed
-        runtime, reconciler, jobs = _state()
         caller = caller_from_headers(request.headers)
         channel = "mcp" if caller["run_id"] else str(body.get("requested_by") or "rest")
-
-        planned = await asyncio.to_thread(ops.plan, action, app_id, runtime=runtime)
-        refused = planned["refusals"]
-        if refused:
-            await asyncio.to_thread(
-                ops.create_operation, action, app_id, requested_by=channel, plan_json=planned,
-                from_version=planned["from_version"], to_version=planned["to_version"],
-                status=ops.FAILED, caller=caller, error=refused[0]["message"])
-            return JSONResponse({"ok": False, "error": refused[0], "refusals": refused},
-                                status_code=409)
-
-        loop = asyncio.get_running_loop()
-        is_live = ops.make_live_checker(jobs, loop)
-
-        def _conflict(winner_id):
-            return JSONResponse({"operation_id": winner_id, "status": "running"}, status_code=202)
-
-        if planned["effect"] == "noop":
-            op_id = await asyncio.to_thread(
-                ops.create_operation, action, app_id, requested_by=channel, plan_json=planned,
-                from_version=planned["from_version"], to_version=planned["to_version"],
-                status=ops.NOOP, caller=caller)
-            return {"operation_id": op_id, "status": ops.NOOP}
-
-        if planned["token_required"]:
-            code = ops.verify_plan_token(
-                body.get("plan_token"), action, app_id, planned["from_version"],
-                planned["to_version"])
-            if code:
-                return _bad(code, "this plan carries hazards; run /api/marketplace/plan first "
-                            "and pass its plan_token", hazards=planned["hazards"])
-
-        spec = None
-        if action == "install":
-            from src.apps.catalog import get_catalog, is_marketplace_app
-            from src.apps.reconciler import AppSpec
-            from src.apps.routes import _config_for_install
-
-            catalog = await asyncio.to_thread(get_catalog, False)
-            entry = ops._catalog_entry(catalog, app_id) or {}
-            if (entry.get("version") or "") != planned["to_version"]:
-                return _bad("plan_stale", "the catalog moved after the plan; re-plan", 409)
-            spec = AppSpec(
-                app_id=app_id, version=entry.get("version") or "", repo=entry.get("repo"),
-                ref=entry.get("ref") or "HEAD", granted_permissions=[],
-                # Sync DB read (LocalMirror.list): off the event loop.
-                config=await asyncio.to_thread(_config_for_install, app_id, {}, runtime, reconciler),
-                signed=await asyncio.to_thread(is_marketplace_app, app_id, entry.get("repo")))
-
-        # The insert is the atomic per-app reservation (partial unique index):
-        # reserve BEFORE any job starts, so two racing requests cannot both run.
-        detach = planned["detach"]
-        try:
-            op_id = await asyncio.to_thread(
-                ops.create_operation, action, app_id, requested_by=channel, plan_json=planned,
-                from_version=planned["from_version"], to_version=planned["to_version"],
-                status=ops.SCHEDULED if detach else ops.RUNNING, caller=caller,
-                runtime=runtime, is_live=is_live)
-        except ops.OperationConflict as c:
-            return _conflict(c.operation_id)
-        delay = 3.0 if detach else 0.0
-        if action == "update":
-            ops.start_update(app_id, runtime.get(app_id), runtime=runtime,
-                             reconciler=reconciler, jobs=jobs, operation_id=op_id,
-                             delay_s=delay, approved_version=planned["to_version"])
-        else:
-            ops.start_install(spec, reconciler=reconciler, jobs=jobs, runtime=runtime,
-                              operation_id=op_id, delay_s=delay)
-        out = {"operation_id": op_id, "status": ops.SCHEDULED if detach else ops.RUNNING}
-        if detach:
-            out["next"] = ("end the turn; check GET /api/marketplace/operations/<id> from a "
-                           "new turn and expect to need a fresh MCP session")
-        return JSONResponse(out, status_code=202)
+        payload, status = await apply_operation(
+            app, action, app_id, body.get("plan_token"), caller, channel)
+        return JSONResponse(payload, status_code=status)
 
     @app.get("/api/marketplace/operations/{operation_id}")
     async def get_operation(operation_id: str, identity: dict = Depends(require_identity)):
@@ -650,3 +701,31 @@ def register_marketplace_ops_routes(app: FastAPI) -> None:
         is_live = ops.make_live_checker(jobs, asyncio.get_running_loop())
         return {"operations": await asyncio.to_thread(
             ops.list_operations, app_id, limit, runtime=runtime, is_live=is_live)}
+
+
+def register_agent_access_routes(app: FastAPI) -> None:
+    """``GET/PUT /api/marketplace/agent-access``. Only a signed-in human (JWT)
+    may change the mode: an API key, which is what every agent and the gateway
+    hold, is refused, so an agent cannot grant itself ``manage``."""
+    from fastapi.responses import JSONResponse
+
+    @app.get("/api/marketplace/agent-access")
+    async def get_agent_access(identity: dict = Depends(require_identity)):
+        return {"mode": await asyncio.to_thread(read_agent_access),
+                "modes": list(AGENT_ACCESS_MODES), "default": AGENT_ACCESS_DEFAULT}
+
+    @app.put("/api/marketplace/agent-access")
+    async def put_agent_access(body: dict = Body(...), identity: dict = Depends(require_identity)):
+        if identity.get("api_key"):
+            return JSONResponse({"ok": False, "error": {
+                "code": "jwt_required",
+                "message": "marketplace.agent_access can only be changed by a signed-in user"}},
+                status_code=403)
+        mode = body.get("mode")
+        if mode not in AGENT_ACCESS_MODES:
+            return JSONResponse({"ok": False, "error": {
+                "code": "bad_mode", "message": f"mode must be one of {list(AGENT_ACCESS_MODES)}"}},
+                status_code=400)
+        await asyncio.to_thread(write_agent_access, mode)
+        log.info("marketplace: agent_access set to %s by %s", mode, identity.get("sub"))
+        return {"mode": mode}
