@@ -92,7 +92,7 @@ async def _not_attached_response(request: Request) -> JSONResponse | None:
         return None
     try:
         rows = await asyncio.to_thread(reconciler.local.list)
-    except Exception:  # noqa: BLE001 — cannot tell: stay a plain 404
+    except Exception:  # noqa: BLE001: cannot tell: stay a plain 404
         return None
     if not any(r.get("app_id") == app_id for r in rows):
         return None
@@ -417,7 +417,7 @@ async def _boot_reconcile_and_sync(app: FastAPI) -> None:
                     await coordinator.finish()
         else:
             app.state.boot_phase = "follower_attaching"
-            log.info("apps: the leader finished this boot's app reconcile — "
+            log.info("apps: the leader finished this boot's app reconcile: "
                      "converging to what it left on disk")
             await attach_on_boot(app)
     finally:

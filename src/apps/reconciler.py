@@ -647,7 +647,7 @@ class Reconciler:
                 return False
             return all(self._on_disk_current(d["id"], rows, (*_stack, app_id))
                        for d in self._required_app_dependencies(manifest))
-        except Exception:  # noqa: BLE001 — unreadable/partial package: skip it
+        except Exception:  # noqa: BLE001: unreadable/partial package: skip it
             return False
 
     async def _attach_current_in_process(self) -> dict[str, Any]:
@@ -668,7 +668,7 @@ class Reconciler:
             except Exception as e:  # noqa: BLE001
                 log.exception("apps: early attach failed for %s", app_id)
                 errors.append({"app_id": app_id, "action": "attach", "error": str(e)})
-        log.info("apps: early attach — attached=%d skipped=%s errors=%d",
+        log.info("apps: early attach: attached=%d skipped=%s errors=%d",
                  len(attached), skipped, len(errors))
         return {"attached": attached, "skipped": skipped, "errors": errors}
 

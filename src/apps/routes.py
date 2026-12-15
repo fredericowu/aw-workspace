@@ -2352,7 +2352,7 @@ async def early_attach_on_boot(app: FastAPI) -> None:
     try:
         result = await asyncio.wait_for(reconciler.attach_current_in_process(),
                                         timeout=_BOOT_RECONCILE_TIMEOUT)
-        log.info("apps: early boot attach — attached=%d skipped=%s errors=%d",
+        log.info("apps: early boot attach: attached=%d skipped=%s errors=%d",
                  len(result["attached"]), result["skipped"], len(result["errors"]))
     except asyncio.TimeoutError:
         log.error("apps: early boot attach exceeded %ss", _BOOT_RECONCILE_TIMEOUT)
