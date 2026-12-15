@@ -638,6 +638,10 @@ class Reconciler:
         return (row.get("version"), bool(row.get("signed")),
                 tuple(sorted(row.get("granted_permissions") or [])))
 
+    def finish_early_attach(self) -> None:
+        """This worker is a settled follower: stop tracking early attaches."""
+        self._early_fp.clear()
+
     async def release_early_attached(self) -> list[str]:
         """Unload (no provisioning side effects) whatever the follower pre-wait
         attach mounted. Called when this worker is promoted to leader: the
@@ -684,19 +688,32 @@ class Reconciler:
             if not await asyncio.to_thread(self._on_disk_current, app_id, rows):
                 skipped.append(app_id)
                 continue
+            before = set(self.runtime.loaded_slugs())
             try:
                 await self.attach(app_id, rows)
-                loaded = self.runtime.get(app_id)
-                if loaded is None or loaded.manifest.id != app_id or \
-                        loaded.manifest.version != rows[app_id].get("version"):
-                    # The leader replaced the package between the check and
-                    # the load: do not keep serving bytes the mirror does not
+                # attach() also loads required dependencies recursively, and a
+                # package swapped after validation registers under ITS manifest
+                # id: judge everything this call newly loaded, not just app_id.
+                new = [a for a in self.runtime.loaded_slugs() if a not in before]
+                bad = False
+                for a in new:
+                    loaded = self.runtime.get(a)
+                    if a not in rows or loaded is None or \
+                            loaded.manifest.version != rows[a].get("version"):
+                        bad = True
+                if not bad and self.runtime.get(app_id) is None:
+                    bad = True
+                if bad:
+                    # The leader replaced a package between the check and the
+                    # load: do not keep serving bytes the mirror does not
                     # describe. It converges after the leader's pass.
-                    await self.detach(app_id)
+                    for a in reversed(new):
+                        await self.detach(a)
                     skipped.append(app_id)
                     continue
-                self._early_fp[app_id] = self._row_fingerprint(rows[app_id])
-                attached.append(app_id)
+                for a in new:
+                    self._early_fp[a] = self._row_fingerprint(rows[a])
+                    attached.append(a)
             except Exception as e:  # noqa: BLE001
                 log.exception("apps: early attach failed for %s", app_id)
                 errors.append({"app_id": app_id, "action": "attach", "error": str(e)})
@@ -746,7 +763,15 @@ class Reconciler:
                 log.exception("apps: converge failed to attach %s", app_id)
                 errors.append({"app_id": app_id, "action": "attach", "error": str(e)})
 
-        self._early_fp.clear()  # each early attach is checked exactly once
+        # Keep early-attach ownership across broadcasts (a promoted follower
+        # must still release them): re-baseline to what is mounted now, and
+        # forget what is no longer loaded. finish_early_attach() ends it.
+        for app_id in list(self._early_fp):
+            row = rows.get(app_id)
+            if row is None or not self.runtime.is_loaded(app_id):
+                self._early_fp.pop(app_id, None)
+            else:
+                self._early_fp[app_id] = self._row_fingerprint(row)
 
         # Third case, beside attach and detach: an app that stays loaded at the
         # same version whose CONFIG moved under this worker — another worker

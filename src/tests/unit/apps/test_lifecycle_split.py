@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 
 import pytest
 from fastapi import FastAPI
@@ -1149,3 +1150,71 @@ def test_promoted_follower_releases_early_attached_apps_before_provisioning(
     assert not runtime.is_loaded("w3app"), \
         "a promoted leader must see early-attached apps as absent so it provisions them"
     assert asyncio.run(rec.release_early_attached()) == []
+
+
+def _dependent_pkg(tmp_path, dep="zdep"):
+    pkg = _pkg(tmp_path, version="1.0.0")
+    mp = os.path.join(pkg, "aw-app.json")
+    m = json.load(open(mp))
+    m["dependencies"] = {"apps": [{"id": dep}]}
+    json.dump(m, open(mp, "w"))
+    return pkg
+
+
+def _dep_rows(tmp_path):
+    dep_row = _row(_pkg(tmp_path, slug="zdep", version="1.0.0"), "1.0.0")
+    dep_row["app_id"] = "zdep"
+    dep_row["signed"] = True
+    # dependent listed BEFORE its dependency: attach() loads zdep recursively
+    return [_row(_dependent_pkg(tmp_path), "1.0.0"), dep_row]
+
+
+def test_early_attach_tracks_recursively_loaded_dependencies(
+        runtime, tmp_path, monkeypatch):
+    fx = _Effects()
+    fx.wire(runtime, monkeypatch)
+    rows = _dep_rows(tmp_path)
+    rec = _early_reconciler(runtime, monkeypatch, rows)
+    result = asyncio.run(rec.attach_current_in_process())
+    assert sorted(result["attached"]) == ["w3app", "zdep"], result
+
+    rows[1]["signed"] = False  # trust revoked on the dependency, same version
+    conv = asyncio.run(rec.converge_in_process())
+    assert "zdep" in conv["detached"] and runtime.get("zdep").signed is False, conv
+
+    assert sorted(asyncio.run(rec.release_early_attached())) == ["w3app", "zdep"]
+
+
+def test_early_attach_unloads_app_registered_under_a_swapped_id(
+        runtime, tmp_path, monkeypatch):
+    fx = _Effects()
+    fx.wire(runtime, monkeypatch)
+    pkg = _pkg(tmp_path, version="1.0.0")
+    rec = _early_reconciler(runtime, monkeypatch, [_row(pkg, "1.0.0")])
+    real = rec._on_disk_current
+
+    def swap_id(*a, **k):
+        ok = real(*a, **k)
+        mp = os.path.join(pkg, "aw-app.json")
+        m = json.load(open(mp))
+        m["id"] = "other"
+        json.dump(m, open(mp, "w"))
+        return ok
+
+    monkeypatch.setattr(rec, "_on_disk_current", swap_id)
+    result = asyncio.run(rec.attach_current_in_process())
+    assert result["attached"] == [] and result["skipped"] == ["w3app"], result
+    assert runtime.loaded_slugs() == [], "the swapped-id app must not stay mounted"
+
+
+def test_broadcast_between_early_attach_and_promotion_keeps_ownership(
+        runtime, tmp_path, monkeypatch):
+    fx = _Effects()
+    fx.wire(runtime, monkeypatch)
+    pkg = _pkg(tmp_path, version="1.0.0")
+    rec = _early_reconciler(runtime, monkeypatch, [_row(pkg, "1.0.0")])
+    asyncio.run(rec.attach_current_in_process())
+    asyncio.run(rec.converge_in_process())  # intervening apps:changed
+
+    assert asyncio.run(rec.release_early_attached()) == ["w3app"]
+    assert not runtime.is_loaded("w3app")
