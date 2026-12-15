@@ -1018,7 +1018,6 @@ def test_early_attach_skips_an_app_the_leader_is_upgrading(runtime, tmp_path, mo
 
 
 def test_coordinator_runs_follower_hook_once_before_waiting(tmp_path):
-    from src.apps import fs_lock
     from src.apps.boot_reconcile_coord import BootReconcileCoordinator
 
     lock_dir = str(tmp_path / "locks")
@@ -1085,3 +1084,68 @@ def test_not_attached_app_answers_503_unknown_app_stays_404(tmp_path, monkeypatc
     assert c.get("/api/apps/nope/status").status_code == 404
     assert c.get("/api/apps/loaded/zzz").status_code == 404  # attached: normal 404
     assert c.get("/definitely/not/a/route").status_code == 404
+
+
+def test_early_attach_rejects_manifest_id_mismatch(runtime, tmp_path, monkeypatch):
+    fx = _Effects()
+    fx.wire(runtime, monkeypatch)
+    pkg = _pkg(tmp_path, version="1.0.0")
+    row = _row(pkg, "1.0.0")
+    row["app_id"] = "someone-else"
+    rec = _early_reconciler(runtime, monkeypatch, [row])
+    result = asyncio.run(rec.attach_current_in_process())
+    assert result["attached"] == [] and result["skipped"] == ["someone-else"], result
+    assert runtime.loaded_slugs() == []
+
+
+def test_early_attach_unloads_a_package_swapped_after_validation(
+        runtime, tmp_path, monkeypatch):
+    fx = _Effects()
+    fx.wire(runtime, monkeypatch)
+    pkg = _pkg(tmp_path, version="1.0.0")
+    rec = _early_reconciler(runtime, monkeypatch, [_row(pkg, "1.0.0")])
+    real = rec._on_disk_current
+
+    def swap_after_check(*a, **k):
+        ok = real(*a, **k)
+        _pkg(tmp_path, version="2.0.0")  # leader replaces the dir right after
+        return ok
+
+    monkeypatch.setattr(rec, "_on_disk_current", swap_after_check)
+    result = asyncio.run(rec.attach_current_in_process())
+    assert result["attached"] == [] and result["skipped"] == ["w3app"], result
+    assert not runtime.is_loaded("w3app")
+
+
+def test_same_version_trust_change_remounts_an_early_attached_app(
+        runtime, tmp_path, monkeypatch):
+    fx = _Effects()
+    fx.wire(runtime, monkeypatch)
+    pkg = _pkg(tmp_path, version="1.0.0")
+    row = _row(pkg, "1.0.0")
+    row["signed"] = True
+    rec = _early_reconciler(runtime, monkeypatch, [row])
+    asyncio.run(rec.attach_current_in_process())
+    assert runtime.get("w3app").signed is True
+
+    row["signed"] = False  # leader's pass revoked trust, same version
+    result = asyncio.run(rec.converge_in_process())
+    assert result["detached"] == ["w3app"] and result["attached"] == ["w3app"], result
+    assert runtime.get("w3app").signed is False
+    # checked once: a further converge is a no-op
+    assert asyncio.run(rec.converge_in_process())["detached"] == []
+
+
+def test_promoted_follower_releases_early_attached_apps_before_provisioning(
+        runtime, tmp_path, monkeypatch):
+    fx = _Effects()
+    fx.wire(runtime, monkeypatch)
+    pkg = _pkg(tmp_path, version="1.0.0")
+    rec = _early_reconciler(runtime, monkeypatch, [_row(pkg, "1.0.0")])
+    asyncio.run(rec.attach_current_in_process())
+    assert runtime.is_loaded("w3app")
+
+    assert asyncio.run(rec.release_early_attached()) == ["w3app"]
+    assert not runtime.is_loaded("w3app"), \
+        "a promoted leader must see early-attached apps as absent so it provisions them"
+    assert asyncio.run(rec.release_early_attached()) == []
