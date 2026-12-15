@@ -141,6 +141,34 @@ class MarketplaceSource(SQLModel, table=True):
     created_at: Optional[float] = Field(default=None)
 
 
+class MarketplaceOperation(SQLModel, table=True):
+    """Audit log + durable status of one marketplace install/update.
+
+    ``InstallJobs`` is the live tracker but it is in-memory with a 15 minute
+    Redis mirror, so a core restart loses it, which is exactly when a caller
+    needs to ask "what happened". See ``src/apps/marketplace_ops.py``.
+    ``requested_by`` is the channel: ``mcp`` | ``rest`` | ``cli`` | ``ui``.
+    """
+
+    __tablename__ = "marketplace_operations"  # type: ignore[assignment]
+
+    id: str = Field(primary_key=True)
+    action: str
+    app_id: str = Field(index=True)
+    status: str = Field(default="running", index=True)
+    from_version: str = Field(default="")
+    to_version: str = Field(default="")
+    requested_by: str = Field(default="rest")
+    caller_run_id: str = Field(default="")
+    caller_agent: str = Field(default="")
+    caller_session_id: str = Field(default="")
+    plan: dict[str, Any] = Field(default_factory=dict, sa_column=Column(JSONB))
+    hazards: list[str] = Field(default_factory=list, sa_column=Column(JSONB))
+    error: Optional[str] = Field(default=None)
+    started_at: Optional[float] = Field(default=None)
+    finished_at: Optional[float] = Field(default=None)
+
+
 class ApiScope(SQLModel, table=True):
     """A named, reusable set of route rules a scoped API key can bind to.
 

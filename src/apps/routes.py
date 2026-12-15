@@ -50,6 +50,7 @@ from src.apps.activation_audit import last_run_age_s as _activation_audit_last_r
 from src.apps.activation_audit import repair_circuit_rows as _activation_audit_repair_circuit_rows
 from src.apps.degradations import (degradations,
                                    invalidate_cache as invalidate_degradation_cache)
+from src.apps import marketplace_ops
 from src.apps.install_jobs import InstallJobs
 from src.apps.lifecycle import AppLifecycle
 from src.apps.service_relay import ServiceCommandRelay
@@ -1051,6 +1052,17 @@ def register_apps_routes(app: FastAPI) -> AppRuntime:
             if a is not None
         ]
 
+    async def _record_rest_operation(action: str, app_id: str, to_version: str) -> str | None:
+        """Audit row for a legacy install/update route (``requested_by: rest``).
+        Never lets an audit failure block the operation itself."""
+        try:
+            return await asyncio.to_thread(
+                marketplace_ops.create_operation, action, app_id, requested_by="rest",
+                to_version=to_version)
+        except Exception:  # noqa: BLE001
+            log.exception("apps: could not write the %s operation row for %s", action, app_id)
+            return None
+
     @app.post("/api/apps/install")
     async def install_app(data: dict = Body(...), identity: dict = Depends(require_identity)):
         """Kick off an install from a git ``repo`` (fetched + pinned to ``ref``)
@@ -1131,20 +1143,10 @@ def register_apps_routes(app: FastAPI) -> AppRuntime:
             package_dir=package_dir if not repo else None,
         )
         write_cloud = bool(data.get("persist", True))
-        job = jobs.start(app_id)
-
-        async def _run_install() -> None:
-            try:
-                summary = await reconciler.install(spec, write_cloud=write_cloud)
-                jobs.mark_installed(app_id, summary)
-            except ManifestError as e:
-                log.warning("apps: install failed for %s: %s", app_id, e)
-                jobs.mark_failed(app_id, f"invalid manifest: {e}")
-            except Exception as e:  # noqa: BLE001 — surfaced via the status endpoint
-                log.exception("apps: install failed for %s", app_id)
-                jobs.mark_failed(app_id, f"install failed: {e}")
-
-        job.task = asyncio.create_task(_run_install())
+        operation_id = await _record_rest_operation("install", app_id, spec.version)
+        marketplace_ops.start_install(
+            spec, reconciler=reconciler, jobs=jobs, runtime=runtime,
+            write_cloud=write_cloud, operation_id=operation_id)
         return JSONResponse({"app_id": app_id, "status": "installing"}, status_code=202)
 
     @app.get("/api/apps/{slug}/install-status")
@@ -1481,102 +1483,15 @@ def register_apps_routes(app: FastAPI) -> AppRuntime:
         if loaded is None:
             return JSONResponse({"error": f"{slug} not installed"}, status_code=404)
 
-        if jobs.is_installing(slug):
+        # Shared check (W3), like install: at AW_WORKSPACE_WORKERS>1 the
+        # per-process one let two updates of one app start on two workers.
+        if await jobs.is_installing_shared(slug):
             return JSONResponse({"app_id": slug, "status": "installing"}, status_code=202)
 
-        job = jobs.start(slug)
-
-        async def _run_update() -> None:
-            try:
-                catalog_data = await anyio.to_thread.run_sync(get_catalog, True)
-                catalog_entry = next(
-                    (a for a in catalog_data.get("apps", [])
-                     if (a.get("id") or a.get("slug")) == slug),
-                    None,
-                )
-                if catalog_entry is None:
-                    jobs.mark_failed(slug, f"{slug} not found in catalog")
-                    return
-
-                catalog_version = catalog_entry.get("version") or ""
-                catalog_repo = catalog_entry.get("repo")
-
-                # Same version is NOT automatically nothing to do: the install
-                # can still be at the wrong TRUST level, and trust decides
-                # whether high-risk capabilities (`ui:code` above all) were
-                # granted. A side-loaded app carries the version its manifest
-                # declares, so side-loading the very version the catalog
-                # publishes — the normal end of a dev loop, since CI bumped
-                # the manifest — lands exactly here, and short-circuiting left
-                # the app unsigned with no way to update out of it.
-                trust_is_stale = loaded.signed != is_marketplace_app(slug, catalog_repo)
-                if catalog_version and catalog_version == loaded.manifest.version \
-                        and not trust_is_stale:
-                    # This no-op return skips reconcile()/runtime.load() entirely, the
-                    # only place that otherwise calls _register_knowledge — so an app
-                    # whose contributes.knowledge mirror never ran (e.g. it only
-                    # started existing on the boot activation pass, not here) stays
-                    # unmirrored forever if it's already at the catalog version.
-                    # Hash-gated, so re-running it here on an already-synced app is a
-                    # free no-op.
-                    runtime._register_knowledge(loaded)
-                    jobs.mark_installed(
-                        slug,
-                        {"app_id": slug, "status": "no-op", "version": loaded.manifest.version},
-                    )
-                    return
-
-                spec = AppSpec(
-                    app_id=slug,
-                    version=catalog_version,
-                    repo=catalog_repo,
-                    ref=catalog_entry.get("ref") or "HEAD",
-                    granted_permissions=loaded.granted_permissions,
-                    config=loaded.config,
-                    # DERIVED from the catalog entry we just resolved, exactly
-                    # like the install route — NOT carried over from the
-                    # install this one replaces.
-                    #
-                    # It used to be `signed=loaded.signed`, which made trust
-                    # sticky: an app that was ever installed unsigned stayed
-                    # unsigned through every future update, because this is
-                    # the only path that rewrites the spec. Side-loading is
-                    # the normal way to test an app change (`aw-workspace-cli
-                    # sideload`, unsigned by construction — no repo, so
-                    # `is_marketplace_app` is false), so the whole dev loop
-                    # ended in an app permanently missing `ui:code`: no window
-                    # body, no nav row, no titlebar actions, while the chrome
-                    # still drew. The only escape was a full uninstall +
-                    # install, which also wipes the app's config. Hit for real
-                    # on `tasks`, 2026-08-13.
-                    #
-                    # We are updating TO a catalog version here — the app is
-                    # about to be re-fetched from `catalog_repo` — so catalog
-                    # membership is the right question to ask, and asking it
-                    # again is what makes trust self-healing.
-                    signed=is_marketplace_app(slug, catalog_repo),
-                )
-                if reconciler.cloud.configured:
-                    try:
-                        reconciler.cloud.put_desired(
-                            slug, version=spec.version, repo=spec.repo, ref=spec.ref,
-                            granted_permissions=spec.granted_permissions, config=spec.config,
-                            signed=spec.signed)
-                    except Exception:
-                        log.exception("apps: update of %s did not reach the cloud registry", slug)
-                await asyncio.to_thread(reconciler.local.upsert, spec, loaded.package_dir)
-
-                summary = await reconciler.reconcile()
-                for error in summary.get("errors", []):
-                    if error.get("app_id") == slug:
-                        jobs.mark_failed(slug, f"update failed: {error.get('error')}")
-                        return
-                jobs.mark_installed(slug, summary)
-            except Exception as e:  # noqa: BLE001 — surfaced via the status endpoint
-                log.exception("apps: update failed for %s", slug)
-                jobs.mark_failed(slug, f"update failed: {e}")
-
-        job.task = asyncio.create_task(_run_update())
+        operation_id = await _record_rest_operation("update", slug, "")
+        marketplace_ops.start_update(
+            slug, loaded, runtime=runtime, reconciler=reconciler, jobs=jobs,
+            operation_id=operation_id)
         return JSONResponse({"app_id": slug, "status": "installing"}, status_code=202)
 
     @app.get("/api/apps/{slug}/versions")
