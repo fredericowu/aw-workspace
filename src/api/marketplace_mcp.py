@@ -95,10 +95,6 @@ def refusal(code: str, message: str, next_step: str = "") -> dict:
     return {"ok": False, "error": {"code": code, "message": message, "next": next_step}}
 
 
-def _state():
-    raise RuntimeError("bound at registration")  # replaced per-app in register
-
-
 # --- tool bodies (blocking; run via to_thread) -------------------------------
 
 
@@ -167,10 +163,20 @@ def app_info(runtime, jobs, args: dict) -> dict:
     catalog = catalog_mod.get_catalog(False)
     entry = ops._catalog_entry(catalog, app_id)
     loaded = runtime.get(app_id)
+    # A cold catalog failure returns no apps plus an error: absence and version
+    # currency cannot be asserted from it.
+    catalog_down = bool(catalog.get("error")) and entry is None
     if entry is None and loaded is None:
+        if catalog_down:
+            return refusal("catalog_unavailable",
+                           f"the catalog could not be read ({catalog['error']}); cannot tell "
+                           f"whether {app_id} exists", "retry later or check list_marketplace_sources")
         return refusal("not_found", f"{app_id} is neither installed nor in the catalog")
+    state = _app_state(app_id, entry, loaded, jobs)
+    if catalog_down and state in ("current", "outdated"):
+        state = "installed_unchecked"
     out: dict[str, Any] = {
-        "ok": True, "id": app_id, "state": _app_state(app_id, entry, loaded, jobs),
+        "ok": True, "id": app_id, "state": state,
         "catalog": {k: v for k, v in (entry or {}).items() if not k.startswith("_")} or None,
         "required_dependencies": ops._required_dep_ids(entry or {}),
         "dependents": ops._dependents(runtime, app_id),
@@ -184,6 +190,8 @@ def app_info(runtime, jobs, args: dict) -> dict:
         }
         out["requested_permissions"] = [
             {"permission": p, "high_risk": capabilities.is_high_risk(p)} for p in perms]
+    if catalog.get("error") or catalog.get("stale"):
+        out["catalog_warning"] = catalog.get("error") or "catalog served from a stale cache"
     if entry is not None:
         # check_manifest=False: no per-app manifest fetch on an info read.
         planned = ops.plan("update" if loaded else "install", app_id, runtime=runtime,
@@ -324,8 +332,11 @@ def register_core_mcp(*, port: int | None = None, version: str | None = None,
         with open(path) as f:
             if json.load(f) == data:
                 return False
-    except (FileNotFoundError, json.JSONDecodeError):
-        pass
+    except (FileNotFoundError, ValueError):
+        pass  # absent or unparseable/undecodable (JSONDecodeError, UnicodeDecodeError): rewrite
+    except OSError as e:  # unreadable (EACCES, a directory at the path, ...): best-effort
+        log.warning("marketplace mcp: could not read %s: %s", path, e)
+        return False
     try:
         os.makedirs(core_dir, exist_ok=True)
         tmp = f"{path}.tmp"

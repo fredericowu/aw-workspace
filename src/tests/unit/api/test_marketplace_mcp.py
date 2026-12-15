@@ -114,6 +114,43 @@ def test_operation_calls_match_the_ops_signatures(app, monkeypatch):
     assert _call(app, "get_app_operation", {"app_id": "weather"})["operations"] == []
 
 
+def test_catalog_outage_is_not_reported_as_absence_or_currency(app, monkeypatch):
+    monkeypatch.setattr("src.apps.catalog.get_catalog",
+                        lambda force=False: {"apps": [], "error": "all catalog sources failed"})
+    gone = _call(app, "get_marketplace_app", {"app_id": "notes"})
+    assert gone["error"]["code"] == "catalog_unavailable"
+    inst = _call(app, "get_marketplace_app", {"app_id": "weather"})
+    assert inst["state"] == "installed_unchecked"
+    assert "all catalog sources failed" in inst["catalog_warning"]
+
+
+def test_stale_catalog_is_flagged_on_app_info(app, monkeypatch):
+    cat = {"apps": [{"id": "weather", "version": "1.1.0", "repo": "o/weather"}], "stale": True}
+    monkeypatch.setattr("src.apps.catalog.get_catalog", lambda force=False: cat)
+    out = _call(app, "get_marketplace_app", {"app_id": "weather"})
+    assert out["state"] == "outdated" and "stale" in out["catalog_warning"]
+
+
+def test_registration_read_errors_never_propagate(tmp_path):
+    core = tmp_path / "_core"
+    core.mkdir()
+    (core / "mcp.json").mkdir()  # a directory where the file should be -> IsADirectoryError
+    assert mm.register_core_mcp(port=9030, version="v1", root=str(tmp_path)) is False
+    (core / "mcp.json").rmdir()
+    (core / "mcp.json").write_bytes(b"\xff\xfe not json")  # UnicodeDecodeError -> rewritten
+    assert mm.register_core_mcp(port=9030, version="v1", root=str(tmp_path)) is True
+
+
+def test_history_resolves_interrupted_rows(app, monkeypatch):
+    """The app_id history path must hand runtime + is_live to list_operations."""
+    from src.apps import marketplace_ops as ops
+
+    got = {}
+    monkeypatch.setattr(ops, "list_operations", lambda *a, **kw: got.update(kw) or [])
+    _call(app, "get_app_operation", {"app_id": "weather"})
+    assert got["runtime"] is not None and callable(got["is_live"])
+
+
 def test_registration_content_version_and_no_rewrite(tmp_path, monkeypatch):
     monkeypatch.setenv("AW_WORKSPACE_API_KEY", "k")
     assert mm.register_core_mcp(port=9030, version="v1.2.3", root=str(tmp_path)) is True
