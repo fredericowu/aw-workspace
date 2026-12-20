@@ -22,9 +22,9 @@ version is not.
 
 So the contract is deliberately narrow, and deliberately brittle:
 
-* Act ONLY if the checkout is on ``master`` AND ``git status --porcelain`` is
-  empty.
-* Then exactly ``git fetch origin master`` + ``git merge --ff-only
+* Act ONLY if the checkout is on origin's default branch AND ``git status
+  --porcelain`` is empty.
+* Then exactly ``git fetch origin <default>`` + ``git merge --ff-only
   FETCH_HEAD``. A non-fast-forward is an error, not a merge commit.
 * Anything else: exit non-zero, naming the branch and listing what is dirty,
   and change nothing.
@@ -43,9 +43,14 @@ import subprocess
 from src.apps.paths import repos_dir
 
 COMMAND = "repo-sync"
-DESCRIPTION = "Fast-forward a shared repos/<name> checkout (master + clean only; refuses otherwise)"
+DESCRIPTION = ("Fast-forward a shared repos/<name> checkout (origin's default branch "
+               "+ clean only; refuses otherwise)")
 
-REQUIRED_BRANCH = "master"
+#: Used only when origin's default branch cannot be read at all (no remote
+#: HEAD over the network and no local ``refs/remotes/origin/HEAD``). The
+#: workspace standard is ``master``; repos still on ``main`` mid-migration are
+#: handled by reading the remote, not by this constant.
+FALLBACK_BRANCH = "master"
 
 #: Exit codes, distinct so a caller (or a workflow step) can tell a refusal
 #: from a breakage without parsing text. A refusal is 2/3, never 1.
@@ -59,7 +64,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="aw-workspace-cli repo-sync", description=DESCRIPTION,
         epilog="Refuses (non-zero, changes nothing) unless the checkout is on "
-               f"{REQUIRED_BRANCH} with a clean working tree. That refusal is "
+               "origin's default branch with a clean working tree. That refusal is "
                "correct behaviour — never reset/stash/checkout to get past it.",
     )
     parser.add_argument("repo", help="Directory name under repos/, e.g. aw-app-template")
@@ -72,6 +77,28 @@ def _build_parser() -> argparse.ArgumentParser:
 def _git(path: str, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-C", path, *args],
                           capture_output=True, text=True, check=False)
+
+
+def _default_branch(path: str) -> str:
+    """origin's default branch, so a repo whose default is ``main`` (or one
+    renamed ``main`` -> ``master`` mid-migration) is judged against what the
+    remote actually serves.
+
+    The remote's own HEAD (``ls-remote --symref``, read-only, no objects
+    fetched) is authoritative: the local ``refs/remotes/origin/HEAD`` is set
+    at clone time and is NOT updated by a later rename on GitHub, so after a
+    rename it still names the old branch. It is only the offline fallback.
+    """
+    remote = _git(path, "ls-remote", "--symref", "origin", "HEAD")
+    if remote.returncode == 0:
+        for ln in remote.stdout.splitlines():
+            # "ref: refs/heads/master\tHEAD"
+            if ln.startswith("ref: refs/heads/") and ln.endswith("\tHEAD"):
+                return ln[len("ref: refs/heads/"):-len("\tHEAD")]
+    local = _git(path, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+    if local.returncode == 0 and local.stdout.strip().startswith("origin/"):
+        return local.stdout.strip()[len("origin/"):]
+    return FALLBACK_BRANCH
 
 
 def run(args: list[str]) -> int:
@@ -99,11 +126,13 @@ def run(args: list[str]) -> int:
         return EXIT_ERROR
     dirt = [ln for ln in status.stdout.splitlines() if ln.strip()]
 
-    if current != REQUIRED_BRANCH:
+    required = _default_branch(path)
+
+    if current != required:
         # Loud on purpose, and it names the branch: the point of the message is
         # that whoever reads it can tell a human WHICH work is parked here.
         print(f"REFUSING to sync {name}: checkout is on branch "
-              f"'{current or '(detached HEAD)'}', not '{REQUIRED_BRANCH}'.")
+              f"'{current or '(detached HEAD)'}', not '{required}'.")
         print(f"  {path}")
         if dirt:
             print(f"  ...and {len(dirt)} uncommitted change(s) on it:")
@@ -115,10 +144,15 @@ def run(args: list[str]) -> int:
               "another agent's in-progress work.")
         print("Do NOT reset, stash, or check out away from it to make this pass — "
               "report this and let a human park the branch.")
+        if {current, required} == {"main", "master"}:
+            print(f"Hint: origin's default branch is now '{required}'. If this "
+                  f"checkout's '{current}' is just the pre-rename name of it, a human "
+                  f"can rename it: git branch -m {current} {required} && "
+                  f"git branch -u origin/{required}")
         return EXIT_WRONG_BRANCH
 
     if dirt:
-        print(f"REFUSING to sync {name}: on '{REQUIRED_BRANCH}' but the working tree "
+        print(f"REFUSING to sync {name}: on '{required}' but the working tree "
               f"has {len(dirt)} uncommitted change(s).")
         print(f"  {path}")
         for ln in dirt[:20]:
@@ -129,33 +163,33 @@ def run(args: list[str]) -> int:
               "another agent's work; report this instead.")
         return EXIT_DIRTY
 
-    # ---- clean on master: the only state in which this command acts ----
+    # ---- clean on the default branch: the only state in which this command acts ----
     if ns.dry_run:
-        print(f"{name}: on '{REQUIRED_BRANCH}', working tree clean — a real run would "
-              f"fetch origin {REQUIRED_BRANCH} and merge --ff-only.")
-        ahead = _git(path, "log", "--oneline", f"HEAD..origin/{REQUIRED_BRANCH}")
+        print(f"{name}: on '{required}', working tree clean — a real run would "
+              f"fetch origin {required} and merge --ff-only.")
+        ahead = _git(path, "log", "--oneline", f"HEAD..origin/{required}")
         pending = [ln for ln in ahead.stdout.splitlines() if ln.strip()]
         print(f"  {len(pending)} commit(s) pending in the LAST-FETCHED "
-              f"origin/{REQUIRED_BRANCH} (no fetch was performed, so this can be stale):")
+              f"origin/{required} (no fetch was performed, so this can be stale):")
         for ln in pending[:20]:
             print(f"    {ln}")
         return EXIT_OK
 
     before = _git(path, "rev-parse", "HEAD").stdout.strip()
 
-    fetch = _git(path, "fetch", "origin", REQUIRED_BRANCH)
+    fetch = _git(path, "fetch", "origin", required)
     if fetch.returncode != 0:
-        print(f"error: git fetch origin {REQUIRED_BRANCH} failed in {path}:\n"
+        print(f"error: git fetch origin {required} failed in {path}:\n"
               f"{fetch.stderr.strip()}")
         return EXIT_ERROR
 
-    # --ff-only, never a plain merge: if origin/master and this checkout have
+    # --ff-only, never a plain merge: if origin/<default> and this checkout have
     # diverged, something committed here that is not upstream, and resolving
     # that is a human's call. The error is the right outcome.
     merge = _git(path, "merge", "--ff-only", "FETCH_HEAD")
     if merge.returncode != 0:
         print(f"error: fast-forward of {name} failed — the checkout has diverged from "
-              f"origin/{REQUIRED_BRANCH} (local commits that are not upstream).")
+              f"origin/{required} (local commits that are not upstream).")
         print(f"  {path}")
         print(merge.stdout.strip() or merge.stderr.strip())
         print("Nothing was discarded. A human needs to look at the local commits.")
@@ -163,10 +197,10 @@ def run(args: list[str]) -> int:
 
     after = _git(path, "rev-parse", "HEAD").stdout.strip()
     if before == after:
-        print(f"{name}: already up to date at {after[:12]} ({REQUIRED_BRANCH}, clean).")
+        print(f"{name}: already up to date at {after[:12]} ({required}, clean).")
         return EXIT_OK
 
-    print(f"{name}: fast-forwarded {before[:12]} -> {after[:12]} on {REQUIRED_BRANCH}.")
+    print(f"{name}: fast-forwarded {before[:12]} -> {after[:12]} on {required}.")
     log = _git(path, "log", "--oneline", f"{before}..{after}")
     for ln in log.stdout.splitlines()[:20]:
         print(f"  {ln}")

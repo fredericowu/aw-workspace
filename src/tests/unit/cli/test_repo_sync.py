@@ -161,3 +161,72 @@ def test_dry_run_touches_nothing(shared_tree, capsys):
     assert repo_sync.run(["demo", "--dry-run"]) == repo_sync.EXIT_OK
     assert _state(shared_tree) == before
     assert "would" in capsys.readouterr().out.lower()
+
+
+# ---- the required branch is origin's default, not a hardcoded 'master' ----
+
+def _origin(checkout):
+    return _git(checkout, "remote", "get-url", "origin").stdout.strip()
+
+
+def test_main_default_repo_syncs_on_main(tmp_path, monkeypatch, capsys):
+    """A repo whose default branch is still `main` (mid-migration) must sync
+    on `main` instead of refusing it as 'not master'."""
+    origin = tmp_path / "origin.git"
+    seed = tmp_path / "seed"
+    (tmp_path / "repos").mkdir()
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(seed)], check=True)
+    _git(seed, "config", "user.email", "t@example.com")
+    _git(seed, "config", "user.name", "t")
+    (seed / "a.txt").write_text("one\n")
+    _git(seed, "add", "-A")
+    _git(seed, "commit", "-qm", "c1")
+    _git(seed, "remote", "add", "origin", str(origin))
+    _git(seed, "push", "-q", "origin", "main")
+    checkout = tmp_path / "repos" / "demo"
+    subprocess.run(["git", "clone", "-q", str(origin), str(checkout)], check=True)
+    (seed / "b.txt").write_text("two\n")
+    _git(seed, "add", "-A")
+    _git(seed, "commit", "-qm", "c2")
+    _git(seed, "push", "-q", "origin", "main")
+    monkeypatch.setenv("AW_WORKSPACE_CONTAINER_DIR", str(tmp_path))
+
+    assert repo_sync.run(["demo"]) == repo_sync.EXIT_OK
+    assert (checkout / "b.txt").exists()
+    assert "on main" in capsys.readouterr().out
+
+
+def test_remote_renamed_after_clone_is_judged_against_the_remote(shared_tree, capsys):
+    """origin renames master -> trunk after the clone; the local
+    refs/remotes/origin/HEAD still says master. The remote is authoritative,
+    so a checkout on master now refuses (names both branches, changes
+    nothing) instead of fetching a branch that no longer exists."""
+    origin = _origin(shared_tree)
+    subprocess.run(["git", "-C", origin, "branch", "-m", "master", "trunk"], check=True)
+    subprocess.run(["git", "-C", origin, "symbolic-ref", "HEAD", "refs/heads/trunk"], check=True)
+    assert _git(shared_tree, "symbolic-ref", "--short",
+                "refs/remotes/origin/HEAD").stdout.strip() == "origin/master"
+    before = _state(shared_tree)
+
+    assert repo_sync.run(["demo"]) == repo_sync.EXIT_WRONG_BRANCH
+
+    assert _state(shared_tree) == before
+    out = capsys.readouterr().out
+    assert "'master'" in out and "'trunk'" in out
+
+
+def test_rename_hint_for_a_main_checkout_after_main_to_master(shared_tree, capsys):
+    _git(shared_tree, "branch", "-m", "master", "main")
+    assert repo_sync.run(["demo"]) == repo_sync.EXIT_WRONG_BRANCH
+    out = capsys.readouterr().out
+    assert "git branch -m main master" in out
+
+
+def test_unreachable_remote_falls_back_to_local_origin_head(shared_tree, capsys):
+    """Offline: ls-remote fails, so the local origin/HEAD decides; with
+    neither, the workspace standard FALLBACK_BRANCH."""
+    _git(shared_tree, "remote", "set-url", "origin", str(shared_tree.parent / "gone.git"))
+    assert repo_sync._default_branch(str(shared_tree)) == "master"
+    _git(shared_tree, "remote", "set-head", "origin", "-d")
+    assert repo_sync._default_branch(str(shared_tree)) == repo_sync.FALLBACK_BRANCH
