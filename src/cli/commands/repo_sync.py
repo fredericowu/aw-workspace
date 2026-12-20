@@ -52,6 +52,9 @@ DESCRIPTION = ("Fast-forward a shared repos/<name> checkout (origin's default br
 #: handled by reading the remote, not by this constant.
 FALLBACK_BRANCH = "master"
 
+#: Cap on the remote-HEAD read in ``_default_branch``.
+LS_REMOTE_TIMEOUT_S = 10
+
 #: Exit codes, distinct so a caller (or a workflow step) can tell a refusal
 #: from a breakage without parsing text. A refusal is 2/3, never 1.
 EXIT_OK = 0
@@ -89,8 +92,18 @@ def _default_branch(path: str) -> str:
     at clone time and is NOT updated by a later rename on GitHub, so after a
     rename it still names the old branch. It is only the offline fallback.
     """
-    remote = _git(path, "ls-remote", "--symref", "origin", "HEAD")
-    if remote.returncode == 0:
+    # Bounded and non-interactive: this runs before the guards, so a stalled
+    # remote or a git waiting on a credential prompt must fall through to
+    # the local fallback instead of hanging the command.
+    try:
+        remote = subprocess.run(
+            ["git", "-C", path, "ls-remote", "--symref", "origin", "HEAD"],
+            capture_output=True, text=True, check=False, timeout=LS_REMOTE_TIMEOUT_S,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+    except subprocess.TimeoutExpired:
+        remote = None
+    if remote is not None and remote.returncode == 0:
         for ln in remote.stdout.splitlines():
             # "ref: refs/heads/master\tHEAD"
             if ln.startswith("ref: refs/heads/") and ln.endswith("\tHEAD"):

@@ -230,3 +230,21 @@ def test_unreachable_remote_falls_back_to_local_origin_head(shared_tree, capsys)
     assert repo_sync._default_branch(str(shared_tree)) == "master"
     _git(shared_tree, "remote", "set-head", "origin", "-d")
     assert repo_sync._default_branch(str(shared_tree)) == repo_sync.FALLBACK_BRANCH
+
+
+def test_stalled_remote_read_falls_back_instead_of_hanging(shared_tree, monkeypatch):
+    """A stalled ls-remote (network hang, credential prompt) must time out
+    and fall through to the local origin/HEAD, not block the command."""
+    real_run = subprocess.run
+    seen = {}
+
+    def fake_run(cmd, *a, **kw):
+        if "ls-remote" in cmd:
+            seen["timeout"] = kw.get("timeout")
+            seen["prompt"] = (kw.get("env") or {}).get("GIT_TERMINAL_PROMPT")
+            raise subprocess.TimeoutExpired(cmd, kw.get("timeout"))
+        return real_run(cmd, *a, **kw)
+
+    monkeypatch.setattr(repo_sync.subprocess, "run", fake_run)
+    assert repo_sync._default_branch(str(shared_tree)) == "master"
+    assert seen == {"timeout": repo_sync.LS_REMOTE_TIMEOUT_S, "prompt": "0"}
