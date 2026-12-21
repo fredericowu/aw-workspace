@@ -1,0 +1,304 @@
+"""Remote-folder publishing (design-aw-app-filesystem-v1, card 43d5bf3b).
+
+One mounter app publishes read-only FUSE mounts under a *shared mount root*
+that ``aw-remote-host`` prepares at every boot. Core's part, all here:
+
+* the two volume placeholders (``$AW_REMOTE_MOUNTS_ROOT`` for the mounter,
+  ``$AW_REMOTE_FOLDERS`` for subscribers) -- resolved by
+  :func:`mounter_bind` / :func:`subscriber_bind`;
+* a vault key for the mounter that can reach only the secrets app's read and
+  request-status routes (:func:`ensure_vault_key`) -- never the master key;
+* the audience disclosure (:func:`audience`) the Settings panel shows before
+  the first mount;
+* the doctor view (:func:`status`) -- what is missing, what is stale.
+
+Everything degrades to "unsupported": no root, no grant, no DB means the
+placeholder expands to nothing and the app shows Unsupported. There is no
+fallback to mapped folders or any other path.
+"""
+from __future__ import annotations
+
+import errno
+import logging
+import os
+import threading
+from typing import Any
+
+from src.apps import hostpower, paths
+
+log = logging.getLogger(__name__)
+
+#: Host path of the shared root, exported by aw-remote-host only after it
+#: proved the mount propagates (aw-remote-host PR #10). Unset = unsupported.
+ROOT_ENV = "AW_REMOTE_MOUNTS_ROOT"
+MOUNTER_SOURCE = "$AW_REMOTE_MOUNTS_ROOT"
+SUBSCRIBER_SOURCE = "$AW_REMOTE_FOLDERS"
+
+MOUNTER_CAPABILITY = "host:device-fuse"
+VOLUME_CAPABILITY = "fs:workspace-data"
+MOUNTER_BIND_MODE = "rw,rshared"
+SUBSCRIBER_BIND_MODE = "ro,rslave"
+
+VAULT_KEY_ENV = "AW_VAULT_KEY"
+VAULT_URL_ENV = "AW_VAULT_URL"
+VAULT_SCOPE_NAME = "remote-mounts-vault"
+#: Secrets-app routes (mount-relative). Read a value, poll an approval --
+#: nothing that lists, writes, deletes or edits policy.
+VAULT_RULES: list[dict[str, Any]] = [
+    {"app": "secrets", "paths": ["/secrets/*"], "methods": ["POST"]},
+    {"app": "secrets", "paths": ["/requests/*"], "methods": ["GET"]},
+]
+
+
+def local_root() -> str:
+    """Where the root appears inside THIS (workspace) container."""
+    return os.path.join(paths.workspace_home(), "mounts")
+
+
+def host_root(env: dict[str, str] | None = None) -> str:
+    """The host-side path of the shared root, or ``""`` when unsupported."""
+    value = (env if env is not None else os.environ).get(ROOT_ENV, "").strip()
+    if not value or not os.path.isabs(value):
+        return ""
+    return os.path.normpath(value)
+
+
+def unsupported_reason(env: dict[str, str] | None = None) -> str:
+    """Why no shared root can be handed out, or ``""`` when one can."""
+    offers = hostpower.available_grants(hostpower.host_grants(env))
+    if "fuse" not in offers:
+        return "host has not granted fuse (aw-remote-host --host-power=fuse)"
+    if not host_root(env):
+        return f"{ROOT_ENV} is not exported: the host did not prove a shared mount root"
+    if not os.path.isdir(local_root()):
+        return f"{local_root()} is not visible inside the workspace container"
+    return ""
+
+
+def mounter_bind(app_id: str, mode: str, granted: list[str] | None,
+                 permissions: list[str]) -> tuple[str, str] | None:
+    """``(host_path, bind_mode)`` for ``$AW_REMOTE_MOUNTS_ROOT``, or ``None`` (unsupported host).
+
+    Raises ``ValueError`` for an unauthorized or malformed declaration -- that
+    is a manifest/trust problem, not host availability, and must fail loudly.
+    Authorization needs the *granted* set (high-risk caps are stripped from
+    unsigned apps there); the declared set is never enough.
+    """
+    if mode != "rw":
+        raise ValueError(f"app {app_id!r} {MOUNTER_SOURCE} volume must be read-write")
+    if VOLUME_CAPABILITY not in permissions:
+        raise ValueError(f"app {app_id!r} {MOUNTER_SOURCE} volume requires the "
+                         f"{VOLUME_CAPABILITY!r} permission declared in its manifest")
+    if granted is None or MOUNTER_CAPABILITY not in granted:
+        raise ValueError(f"app {app_id!r} {MOUNTER_SOURCE} volume requires the "
+                         f"{MOUNTER_CAPABILITY!r} capability to be granted (signed apps only)")
+    reason = unsupported_reason()
+    if reason:
+        log.warning("apps: %s: no remote mount root (%s) -- app stays Unsupported",
+                    app_id, reason)
+        return None
+    return host_root(), MOUNTER_BIND_MODE
+
+
+def subscriber_bind(app_id: str, mode: str,
+                    permissions: list[str]) -> tuple[str, str] | None:
+    """Bind for ``$AW_REMOTE_FOLDERS``: always read-only, ``rslave``."""
+    if mode != "ro":
+        raise ValueError(f"app {app_id!r} {SUBSCRIBER_SOURCE} volume must be read-only")
+    if VOLUME_CAPABILITY not in permissions:
+        raise ValueError(f"app {app_id!r} {SUBSCRIBER_SOURCE} volume requires the "
+                         f"{VOLUME_CAPABILITY!r} permission declared in its manifest")
+    if unsupported_reason():
+        return None
+    return host_root(), SUBSCRIBER_BIND_MODE
+
+
+def _declares(manifest, source: str) -> bool:
+    return any(isinstance(v, dict) and str(v.get("source") or "").strip() == source
+               for v in (manifest.runtime.get("volumes") or []))
+
+
+def declares_mounter(manifest) -> bool:
+    return _declares(manifest, MOUNTER_SOURCE)
+
+
+def declares_subscriber(manifest) -> bool:
+    return _declares(manifest, SUBSCRIBER_SOURCE)
+
+
+# ---- vault key ---------------------------------------------------------
+
+
+def _key_path(app_id: str) -> str:
+    return os.path.join(paths.secrets_dir(), f"{app_id}.vault-key")
+
+
+def _key_valid(token: str) -> bool:
+    from src.api.scoped_api_keys import resolve_scoped_key
+    try:
+        claims = resolve_scoped_key(token)
+    except Exception:  # noqa: BLE001 -- DB trouble must not read as "valid"
+        return False
+    return bool(claims)
+
+
+def _scope_id() -> str:
+    from src.api import scoped_api_keys as sk
+    for row in sk.list_scopes():
+        if row["name"] == VAULT_SCOPE_NAME:
+            if row["rules"] != VAULT_RULES:  # never widen silently: reassert
+                sk.update_scope(row["id"], rules=VAULT_RULES)
+            return row["id"]
+    return sk.create_scope(VAULT_SCOPE_NAME, VAULT_RULES)["id"]
+
+
+def ensure_vault_key(app_id: str) -> str | None:
+    """A scoped key for ``app_id`` limited to :data:`VAULT_RULES`, or ``None``.
+
+    The token cannot be re-derived (only its hash is stored), so it is kept in
+    the 0600 secrets dir and re-used while it still resolves; a revoked or
+    expired one is replaced. ``None`` on any failure: the app then starts
+    without vault access and cannot mount, which is the safe direction.
+    """
+    path = _key_path(app_id)
+    try:
+        try:
+            with open(path, encoding="utf-8") as f:
+                existing = f.read().strip()
+        except FileNotFoundError:
+            existing = ""
+        if existing and _key_valid(existing):
+            return existing
+        from src.api import scoped_api_keys as sk
+        name = f"app:{app_id}:vault"
+        for row in sk.list_keys():  # retire stale keys of this app
+            if row["name"] == name and row["revoked_at"] is None:
+                sk.revoke_key(row["id"])
+        token = sk.create_key(name, _scope_id(), None)["token"]
+        tmp = f"{path}.{os.getpid()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(token)
+        os.replace(tmp, path)
+        return token
+    except Exception:  # noqa: BLE001
+        log.exception("apps: could not provision a vault key for %s", app_id)
+        return None
+
+
+def revoke_vault_key(app_id: str) -> None:
+    """Uninstall: revoke the app's key and forget the token. Idempotent."""
+    try:
+        from src.api import scoped_api_keys as sk
+        name = f"app:{app_id}:vault"
+        for row in sk.list_keys():
+            if row["name"] == name and row["revoked_at"] is None:
+                sk.revoke_key(row["id"])
+    except Exception:  # noqa: BLE001
+        log.exception("apps: could not revoke the vault key of %s", app_id)
+    try:
+        os.remove(_key_path(app_id))
+    except FileNotFoundError:
+        pass
+
+
+def vault_env(app_id: str, workspace_host: str, port: int) -> dict[str, str]:
+    token = ensure_vault_key(app_id)
+    if not token:
+        return {}
+    return {VAULT_KEY_ENV: token,
+            VAULT_URL_ENV: f"http://{workspace_host}:{port}/api/apps/secrets"}
+
+
+# ---- audience + doctor -------------------------------------------------
+
+
+def audience(runtime) -> dict[str, Any]:
+    """Who would see every published folder (shown before first mount).
+
+    ``active`` is what actually receives the bind right now; ``declared`` but
+    not active (no root, no permission) is listed so the panel never
+    understates -- or overstates -- the audience.
+    """
+    reason = unsupported_reason()
+    apps = []
+    for slug in sorted(runtime.loaded_slugs()):
+        loaded = runtime.get(slug)
+        if loaded is None or not declares_subscriber(loaded.manifest):
+            continue
+        permitted = VOLUME_CAPABILITY in loaded.manifest.permissions
+        apps.append({"app": slug, "active": permitted and not reason,
+                     "reason": "" if permitted else f"missing {VOLUME_CAPABILITY}"})
+    return {
+        "supported": not reason, "reason": reason,
+        "apps": apps,
+        "agents": {"scope": "all agents with workspace access",
+                   "mount": "/workspace-remote", "access": "read-only"},
+        "all_or_nothing": True,
+    }
+
+
+SCAN_TIMEOUT_S = 3.0
+_scan_lock = threading.Lock()
+
+
+def _scan(root: str, out: list) -> None:
+    try:
+        entries = list(os.scandir(root))
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        out.append({"path": root, "error": errno.errorcode.get(e.errno or 0, str(e))})
+        return
+    for entry in entries:
+        try:
+            entry.stat()
+        except OSError as e:
+            if e.errno == errno.ENOTCONN:
+                out.append({"path": entry.path, "error": "ENOTCONN"})
+
+
+def _stale_entries(root: str, timeout: float = SCAN_TIMEOUT_S) -> list[dict[str, str]]:
+    """Dead mounts under ``root``. A wedged FUSE daemon makes ``stat`` block in
+    the kernel, so the scan runs on a daemon thread with a deadline and a hang
+    is reported as a problem instead of hanging doctor. At most one scan is in
+    flight: while a wedged one still holds the lock, later calls report it
+    without piling up more stuck threads."""
+    if not _scan_lock.acquire(blocking=False):
+        return [{"path": root, "error": "scan still blocked"}]
+    out: list[dict[str, str]] = []
+
+    def run() -> None:
+        try:
+            _scan(root, out)
+        finally:
+            _scan_lock.release()
+
+    t = threading.Thread(target=run, name="remote-mounts-scan", daemon=True)
+    t.start()
+    t.join(timeout)
+    if t.is_alive():
+        return [{"path": root, "error": "scan timed out (unresponsive mount)"}]
+    return out
+
+
+def status(runtime, env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Doctor section. ``problems`` is what should turn doctor red: a mounter
+    is installed *and* the host did grant fuse, yet the root is unusable, or
+    dead mounts linger. An app merely sitting Unsupported is information."""
+    mounters = []
+    for slug in sorted(runtime.loaded_slugs()):
+        loaded = runtime.get(slug)
+        if loaded is not None and declares_mounter(loaded.manifest):
+            mounters.append(slug)
+    reason = unsupported_reason(env)
+    fuse_granted = "fuse" in hostpower.available_grants(hostpower.host_grants(env))
+    stale = _stale_entries(local_root()) if mounters and not reason else []
+    problems: list[str] = []
+    if mounters and fuse_granted and reason:
+        problems.append(reason)
+    problems += [f"dead mount {s['path']} ({s['error']})" for s in stale]
+    return {
+        "mounters": mounters, "supported": not reason, "reason": reason,
+        "root": host_root(env), "stale": stale, "problems": problems,
+    }

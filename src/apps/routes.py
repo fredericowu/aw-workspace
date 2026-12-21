@@ -45,6 +45,7 @@ from jsonschema.validators import validator_for
 from src.api.identity import authorize_ws, require_identity, ws_close_code
 from src.apps import config_store
 from src.apps import hostpower
+from src.apps import remote_mounts
 from src.apps.catalog import get_catalog, is_marketplace_app, list_tags
 from src.apps.activation_audit import last_run_age_s as _activation_audit_last_run_age_s
 from src.apps.activation_audit import repair_circuit_rows as _activation_audit_repair_circuit_rows
@@ -1832,6 +1833,7 @@ def register_apps_routes(app: FastAPI) -> AppRuntime:
         # elevated grant for an app that was uninstalled months ago.
         unused = sorted(g for g in host_offers if g not in claimed)
 
+        remote_mounts_status = await asyncio.to_thread(remote_mounts.status, runtime)
         app_checks = await _app_doctor_checks(runtime)
         autostart_off = _autostart_disabled(runtime)
         autostart_not_running = await asyncio.to_thread(_autostart_not_running, runtime)
@@ -1885,7 +1887,9 @@ def register_apps_routes(app: FastAPI) -> AppRuntime:
                    and not remote_host_postgres_backup["stale"]
                    and not claude_config["corrupt"]
                    and not activation_audit_stale
-                   and not activation_audit_circuits_open),
+                   and not activation_audit_circuits_open
+                   and not remote_mounts_status["problems"]),
+            "remote_mounts": remote_mounts_status,
             "app_checks": app_checks,
             "pending_migrations": pending_migrations,
             "knowledge_mirrors": knowledge_mirror_problems,
@@ -1921,6 +1925,12 @@ def register_apps_routes(app: FastAPI) -> AppRuntime:
             "remote_host_postgres_backup": remote_host_postgres_backup,
             "claude_config": claude_config,
         }
+
+    @app.get("/api/apps/-/remote-folders/audience")
+    async def remote_folders_audience(identity: dict = Depends(require_identity)):
+        """Who sees every published remote folder: the audience disclosure
+        the mounter's panel must show before the first mount. Read-only."""
+        return await asyncio.to_thread(remote_mounts.audience, runtime)
 
     @app.get("/api/apps/-/catalog")
     async def catalog(identity: dict = Depends(require_identity),
