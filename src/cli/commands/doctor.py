@@ -61,6 +61,7 @@ def run(args: list[str]) -> int:
     problems += _limits_not_enforced(report.get("limits_not_enforced_apps") or [])
     problems += _activation_audit(report.get("activation_audit") or {})
     _host_power(report.get("host_power") or {})
+    problems += _remote_mounts(report.get("remote_mounts") or {})
     problems += _mcp(report.get("mcp") or {})
     problems += _redis(report.get("redis") or {})
     problems += _vault(report.get("vault") or {})
@@ -355,6 +356,25 @@ def _host_power(section: dict) -> None:
         print("      drop it from --host-power on the host if nothing needs it")
     if "privileged" in offers:
         print("  ! this host runs app containers WITHOUT isolation (--privileged)")
+
+
+def _remote_mounts(section: dict) -> int:
+    """Remote-folder publishing: shared root + dead mounts. Silent when no
+    installed app publishes folders (nothing to report)."""
+    mounters = section.get("mounters") or []
+    if not mounters:
+        return 0
+    print()
+    print(f"Remote folders — publisher(s): {', '.join(mounters)}")
+    if section.get("supported"):
+        print(f"      shared root ready: {section.get('root')}")
+    else:
+        print(f"  ! unsupported: {section.get('reason')}")
+    for row in section.get("stale") or []:
+        print(f"  ✗ dead mount {row['path']} ({row['error']}) — unmount it from the mounter app")
+    # Counted only when the host DID grant fuse (see remote_mounts.status):
+    # an app merely sitting Unsupported is information, not a fault.
+    return len(section.get("problems") or [])
 
 
 def _mcp(section: dict) -> int:

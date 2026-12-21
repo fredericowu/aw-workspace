@@ -78,6 +78,14 @@ volume gets every mapped folder bind-mounted at `<target>/<name>`, and adding
 or removing one re-mounts it into those already-running containers (see
 `src/api/folders.py` and `AppRuntime.remap_folders`).
 
+**Remote folders** (read-only FUSE mounts published by one mounter app) are a
+separate vocabulary, not mapped folders: `$AW_REMOTE_MOUNTS_ROOT` (mounter,
+needs the granted `host:device-fuse`) and `$AW_REMOTE_FOLDERS` (subscribers,
+always `ro,rslave`). Both expand to nothing unless the host granted `fuse` and
+exported a proven shared root, and there is no fallback to mapped folders.
+`GET /api/apps/-/remote-folders/audience` lists who would see them;
+`doctor` reports the root and dead mounts (`src/apps/remote_mounts.py`).
+
 `aw-workspace-cli` works from any cwd/shell inside the container — no `./`
 prefix, no `cd` into the repo first.
 

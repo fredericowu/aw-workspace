@@ -32,6 +32,7 @@ from starlette.types import Receive, Scope, Send
 import types
 
 from src.apps import hostpower
+from src.apps import remote_mounts
 from src.apps import paths
 from src.apps.fetch import apps_root
 from src.apps.base import AppContext, Plugin
@@ -1547,6 +1548,8 @@ class AppRuntime:
                 self.secret_store.purge(slug)
             except Exception:
                 log.exception("apps: purging secrets for %s failed", slug)
+            if remote_mounts.declares_mounter(loaded.manifest):
+                remote_mounts.revoke_vault_key(slug)
             # Same "real uninstall, not an upgrade" test: drop the app's
             # recorded skill sources so the next materialize deletes what they
             # put in skills/. An upgrade must NOT, or every version bump would
@@ -1856,6 +1859,16 @@ class AppRuntime:
             if name not in optional_granted
         ]
         host_power = tuple(host_power) + tuple(optional_granted)
+        # Scoped vault access for the mounter only, and only when its root
+        # bind actually resolved: the key is limited to the secrets app's
+        # read/request routes, never the master key. No key = the app cannot
+        # fetch credentials = it cannot mount (safe direction).
+        if (remote_mounts.declares_mounter(manifest)
+                and any(v.get("mode") == remote_mounts.MOUNTER_BIND_MODE
+                        for v in volumes.values())):
+            from src.apps.containers import workspace_host
+            env.update(remote_mounts.vault_env(
+                slug, workspace_host(), int(os.environ.get("AW_PORT", "9030"))))
 
         self.containers.register(
             slug, image, port, run_flags=run_flags, resources=resources, env=env,
@@ -2326,6 +2339,24 @@ class AppRuntime:
                         "bind": f"{target.rstrip('/')}/{folder['name']}",
                         "mode": folder_mode,
                     }
+                continue
+            if source in (remote_mounts.MOUNTER_SOURCE, remote_mounts.SUBSCRIBER_SOURCE):
+                # Remote-folder publishing (card 43d5bf3b): the shared root
+                # aw-remote-host prepared. Authorization failures raise;
+                # an unsupported host expands to nothing (app shows
+                # Unsupported) -- never a fallback bind. The propagation
+                # suffix rides in the mode string to the engine.
+                try:
+                    if source == remote_mounts.MOUNTER_SOURCE:
+                        resolved = remote_mounts.mounter_bind(
+                            manifest.id, mode, granted, list(manifest.permissions))
+                    else:
+                        resolved = remote_mounts.subscriber_bind(
+                            manifest.id, mode, list(manifest.permissions))
+                except ValueError as e:
+                    raise ContainerError(str(e)) from e
+                if resolved is not None:
+                    binds[resolved[0]] = {"bind": target, "mode": resolved[1]}
                 continue
             if os.path.isabs(source):
                 raise ContainerError(
