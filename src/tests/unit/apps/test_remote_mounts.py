@@ -280,3 +280,26 @@ def test_doctor_flags_a_dead_mount(host, monkeypatch):
     s = rm.status(_Rt({"filesystem": _manifest([MOUNTER])}))
     assert s["stale"] == [{"path": str(host / "mounts" / "nas"), "error": "ENOTCONN"}]
     assert s["problems"] == [f"dead mount {host / 'mounts' / 'nas'} (ENOTCONN)"]
+
+
+def test_doctor_reports_a_wedged_mount_instead_of_hanging(host, monkeypatch):
+    import threading
+    import time
+    (host / "mounts" / "nas").mkdir()
+    release = threading.Event()
+
+    class _E:
+        path = str(host / "mounts" / "nas")
+
+        def stat(self):
+            release.wait(30)  # a FUSE daemon that never answers
+
+    monkeypatch.setattr(rm.os, "scandir", lambda p: [_E()])
+    monkeypatch.setattr(rm, "SCAN_TIMEOUT_S", 0.3)
+    t0 = time.monotonic()
+    s = rm.status(_Rt({"filesystem": _manifest([MOUNTER])}))
+    second = rm.status(_Rt({"filesystem": _manifest([MOUNTER])}))
+    release.set()
+    assert time.monotonic() - t0 < 5
+    assert s["problems"] and "timed out" in s["problems"][0]
+    assert second["problems"] and "blocked" in second["problems"][0]

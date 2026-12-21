@@ -21,6 +21,7 @@ from __future__ import annotations
 import errno
 import logging
 import os
+import threading
 from typing import Any
 
 from src.apps import hostpower, paths
@@ -237,21 +238,48 @@ def audience(runtime) -> dict[str, Any]:
     }
 
 
-def _stale_entries(root: str) -> list[dict[str, str]]:
-    stale = []
+SCAN_TIMEOUT_S = 3.0
+_scan_lock = threading.Lock()
+
+
+def _scan(root: str, out: list) -> None:
     try:
         entries = list(os.scandir(root))
     except FileNotFoundError:
-        return []
+        return
     except OSError as e:
-        return [{"path": root, "error": errno.errorcode.get(e.errno or 0, str(e))}]
+        out.append({"path": root, "error": errno.errorcode.get(e.errno or 0, str(e))})
+        return
     for entry in entries:
         try:
             entry.stat()
         except OSError as e:
             if e.errno == errno.ENOTCONN:
-                stale.append({"path": entry.path, "error": "ENOTCONN"})
-    return stale
+                out.append({"path": entry.path, "error": "ENOTCONN"})
+
+
+def _stale_entries(root: str, timeout: float = SCAN_TIMEOUT_S) -> list[dict[str, str]]:
+    """Dead mounts under ``root``. A wedged FUSE daemon makes ``stat`` block in
+    the kernel, so the scan runs on a daemon thread with a deadline and a hang
+    is reported as a problem instead of hanging doctor. At most one scan is in
+    flight: while a wedged one still holds the lock, later calls report it
+    without piling up more stuck threads."""
+    if not _scan_lock.acquire(blocking=False):
+        return [{"path": root, "error": "scan still blocked"}]
+    out: list[dict[str, str]] = []
+
+    def run() -> None:
+        try:
+            _scan(root, out)
+        finally:
+            _scan_lock.release()
+
+    t = threading.Thread(target=run, name="remote-mounts-scan", daemon=True)
+    t.start()
+    t.join(timeout)
+    if t.is_alive():
+        return [{"path": root, "error": "scan timed out (unresponsive mount)"}]
+    return out
 
 
 def status(runtime, env: dict[str, str] | None = None) -> dict[str, Any]:
