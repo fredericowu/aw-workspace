@@ -281,18 +281,118 @@ def proxy_env(app_id: str) -> dict[str, str]:
     return {PROXY_TOKEN_ENV: token} if token else {}
 
 
+#: Roles that may act as a human operator of this workspace.
+OPERATOR_ROLES = frozenset({"owner", "admin", "member"})
+#: aw-backend's login-session lifetime (identity_auth.JWT_EXPIRY_HOURS, 365d)
+#: plus a day of slack. A longer-lived token is not a login session.
+MAX_SESSION_S = (365 + 1) * 24 * 3600
+#: Claims that mark a token as something other than an interactive login.
+_NON_LOGIN_CLAIMS = ("cred_kind", "token_use", "aud", "agent_slugs")
+
+
+def _membership_role(claims: dict, workspace: str) -> str:
+    """Lower-cased role of the caller in ``workspace`` ('' if none).
+
+    Both claim spellings are honoured (``workspace`` as login emits it,
+    ``workspace_slug`` as older tokens/tests do); malformed entries are
+    ignored. ``workspace`` is the workspace slug, as emitted by aw-backend's
+    login (``memberships_for`` in identity_claims.py: ``{"workspace":
+    r.workspace_slug, "role": r.role}``) and compared to ``AW_WORKSPACE``.
+    If several entries name this workspace, the *least* privileged
+    role wins, so a stray extra entry can never upgrade a caller.
+    """
+    roles = []
+    for m in claims.get("memberships") or []:
+        if not isinstance(m, dict):
+            continue
+        if str(m.get("workspace") or m.get("workspace_slug") or "") == workspace:
+            roles.append(str(m.get("role") or "").strip().lower())
+    if not roles or any(r not in OPERATOR_ROLES for r in roles):
+        return ""
+    return roles[0]
+
+
+def _login_lifetime_ok(claims: dict) -> bool:
+    iat, exp = claims.get("iat"), claims.get("exp")
+    if isinstance(iat, bool) or isinstance(exp, bool):
+        return False
+    if not isinstance(iat, (int, float)) or not isinstance(exp, (int, float)):
+        return False
+    return 0 < exp - iat <= MAX_SESSION_S
+
+
+def _is_guest(claims: dict) -> bool:
+    return bool(claims.get("guest")) or any(
+        str(claims.get(k) or "").lower() == "guest" for k in ("role", "kind", "user_type"))
+
+
+_warned_workspace_unset = False
+
+
+def _warn_workspace_unset() -> None:
+    """Once per process: with AW_WORKSPACE unset no human can be ``user``."""
+    global _warned_workspace_unset
+    if not _warned_workspace_unset:
+        _warned_workspace_unset = True
+        log.error("apps: AW_WORKSPACE is unset, so no caller can be classified "
+                  "as a 'user' operator; mounter apps will refuse every human")
+
+
 def identity_kind(claims: dict | None) -> str:
-    """Credential class of the verified caller: ``user`` / ``api_key`` /
-    ``scoped`` / ``guest``, or ``none`` when core verified no identity."""
+    """Credential class of the verified caller.
+
+    ``none`` (no verified identity), ``scoped``, ``api_key``, ``guest``,
+    ``connector`` (a minted workspace-connector / purpose-built token),
+    ``other`` (anything that is not positively a human operator), or
+    ``user``.
+
+    ``user`` is a positive allowlist: a signed-in human whose token proves
+    membership of THIS workspace (``AW_WORKSPACE``) as owner/admin/member,
+    carries no connector/delegation marker, and has a login-session
+    lifetime. Everything unrecognised falls to ``other``, never ``user``.
+
+    Known limits (this is a claim-only classifier, no DB lookup):
+
+    * A connector token minted BEFORE aw-backend #45 (no ``cred_kind``
+      claim) is indistinguishable from a login; only the membership and
+      lifetime rules apply, and a 24h owner connector token passes both.
+      Unmarked legacy connector credentials therefore still classify
+      ``user`` until they expire or backend #45 is live.
+    * Membership revoked after minting keeps working until ``exp``.
+    * An agent that shares the operator's files or drives the operator's
+      signed-in browser is inside the operator boundary; this does not
+      (and cannot) separate it. Vault approval is the remaining barrier.
+    * A future guest/visitor shape that still carries an owner/admin/member
+      membership for this workspace would classify ``user``.
+    """
     if not claims:
         return "none"
     if claims.get("scoped"):
         return "scoped"
     if claims.get("api_key"):
         return "api_key"
-    if claims.get("guest") or str(claims.get("role") or "").lower() == "guest":
+    if _is_guest(claims):
         return "guest"
-    return "user" if (claims.get("sub") or claims.get("user_id")) else "none"
+    if not (claims.get("sub") or claims.get("user_id")):
+        return "none"
+    if claims.get("cred_kind"):
+        return "connector" if claims.get("cred_kind") == "workspace_connector" else "other"
+    if any(claims.get(k) for k in _NON_LOGIN_CLAIMS):
+        return "other"
+    workspace = os.environ.get("AW_WORKSPACE", "").strip()
+    if not workspace:
+        _warn_workspace_unset()
+        return "other"
+    if not claims.get("sub"):
+        return "other"
+    # Guest in THIS workspace only; a guest role elsewhere is irrelevant here.
+    if any(str(m.get("role") or "").lower() == "guest"
+           and str(m.get("workspace") or m.get("workspace_slug") or "") == workspace
+           for m in claims.get("memberships") or [] if isinstance(m, dict)):
+        return "guest"
+    if not _membership_role(claims, workspace) or not _login_lifetime_ok(claims):
+        return "other"
+    return "user"
 
 
 # ---- audience + doctor -------------------------------------------------
