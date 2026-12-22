@@ -295,7 +295,10 @@ def _membership_role(claims: dict, workspace: str) -> str:
 
     Both claim spellings are honoured (``workspace`` as login emits it,
     ``workspace_slug`` as older tokens/tests do); malformed entries are
-    ignored. If several entries name this workspace, the *least* privileged
+    ignored. ``workspace`` is the workspace slug, as emitted by aw-backend's
+    login (``memberships_for`` in identity_claims.py: ``{"workspace":
+    r.workspace_slug, "role": r.role}``) and compared to ``AW_WORKSPACE``.
+    If several entries name this workspace, the *least* privileged
     role wins, so a stray extra entry can never upgrade a caller.
     """
     roles = []
@@ -321,6 +324,18 @@ def _login_lifetime_ok(claims: dict) -> bool:
 def _is_guest(claims: dict) -> bool:
     return bool(claims.get("guest")) or any(
         str(claims.get(k) or "").lower() == "guest" for k in ("role", "kind", "user_type"))
+
+
+_warned_workspace_unset = False
+
+
+def _warn_workspace_unset() -> None:
+    """Once per process: with AW_WORKSPACE unset no human can be ``user``."""
+    global _warned_workspace_unset
+    if not _warned_workspace_unset:
+        _warned_workspace_unset = True
+        log.error("apps: AW_WORKSPACE is unset, so no caller can be classified "
+                  "as a 'user' operator; mounter apps will refuse every human")
 
 
 def identity_kind(claims: dict | None) -> str:
@@ -365,9 +380,14 @@ def identity_kind(claims: dict | None) -> str:
     if any(claims.get(k) for k in _NON_LOGIN_CLAIMS):
         return "other"
     workspace = os.environ.get("AW_WORKSPACE", "").strip()
-    if not workspace or not claims.get("sub"):
+    if not workspace:
+        _warn_workspace_unset()
         return "other"
+    if not claims.get("sub"):
+        return "other"
+    # Guest in THIS workspace only; a guest role elsewhere is irrelevant here.
     if any(str(m.get("role") or "").lower() == "guest"
+           and str(m.get("workspace") or m.get("workspace_slug") or "") == workspace
            for m in claims.get("memberships") or [] if isinstance(m, dict)):
         return "guest"
     if not _membership_role(claims, workspace) or not _login_lifetime_ok(claims):

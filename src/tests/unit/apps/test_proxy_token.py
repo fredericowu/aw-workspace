@@ -140,8 +140,6 @@ def test_missing_or_wrong_membership_is_not_user(ws_env, memberships):
 @pytest.mark.parametrize("claims", [
     login(role="guest"), login(guest=True),
     login(memberships=[{"workspace": WS, "role": "guest"}]),
-    login(memberships=[{"workspace": WS, "role": "owner"},
-                       {"workspace": "x", "role": "guest"}]),
 ])
 def test_guest_shapes_are_never_user(ws_env, claims):
     assert rm.identity_kind(claims) != "user"
@@ -172,6 +170,21 @@ def test_workspace_unset_is_never_user(monkeypatch):
     assert rm.identity_kind(login()) == "other"
     monkeypatch.setenv("AW_WORKSPACE", "  ")
     assert rm.identity_kind(login()) == "other"
+
+
+def test_workspace_unset_logs_once(monkeypatch, caplog):
+    monkeypatch.delenv("AW_WORKSPACE", raising=False)
+    monkeypatch.setattr(rm, "_warned_workspace_unset", False)
+    caplog.set_level("ERROR")
+    rm.identity_kind(login())
+    rm.identity_kind(login())
+    assert caplog.text.count("AW_WORKSPACE is unset") == 1
+
+
+def test_guest_elsewhere_does_not_demote_owner_here(ws_env):
+    c = login(memberships=[{"workspace": WS, "role": "owner"},
+                           {"workspace": "other", "role": "guest"}])
+    assert rm.identity_kind(c) == "user"
 
 
 def test_user_id_only_identity_is_never_user(ws_env):
