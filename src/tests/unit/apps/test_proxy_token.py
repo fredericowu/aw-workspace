@@ -75,17 +75,110 @@ def test_token_is_never_logged(home, caplog):
     assert t not in caplog.text
 
 
+WS = "ws1"
+IAT = 1_800_000_000
+DAY = 24 * 3600
+
+
+def login(**over):
+    """Claims of an interactive login JWT, as aw-backend mints them."""
+    c = {"sub": "11", "email": "a@b.c", "iat": IAT, "exp": IAT + 365 * DAY,
+         "memberships": [{"workspace": WS, "role": "owner"}]}
+    c.update(over)
+    return {k: v for k, v in c.items() if v is not None}
+
+
+@pytest.fixture
+def ws_env(monkeypatch):
+    monkeypatch.setenv("AW_WORKSPACE", WS)
+
+
 @pytest.mark.parametrize(("claims", "kind"), [
     (None, "none"), ({}, "none"),
     ({"sub": "workspace-api-key", "api_key": True}, "api_key"),
     ({"sub": "awsk", "scoped": True, "rules": []}, "scoped"),
-    ({"sub": "u1", "email": "a@b.c"}, "user"),
-    ({"sub": "u1", "role": "Guest"}, "guest"),
-    ({"sub": "u1", "guest": True}, "guest"),
     ({"email": "no-sub@b.c"}, "none"),
+    (login(role="Guest"), "guest"),
+    (login(guest=True), "guest"),
 ])
-def test_identity_kind_mapping(claims, kind):
+def test_identity_kind_legacy_mapping(ws_env, claims, kind):
     assert rm.identity_kind(claims) == kind
+
+
+@pytest.mark.parametrize("role", ["owner", "admin", "member", "Owner", " ADMIN "])
+def test_login_member_is_user(ws_env, role):
+    assert rm.identity_kind(login(memberships=[{"workspace": WS, "role": role}])) == "user"
+
+
+def test_workspace_slug_membership_shape_is_user(ws_env):
+    assert rm.identity_kind(
+        login(memberships=[{"workspace_slug": WS, "role": "member"}])) == "user"
+
+
+def test_cred_kind_connector(ws_env):
+    assert rm.identity_kind(login(cred_kind="workspace_connector")) == "connector"
+    assert rm.identity_kind(login(cred_kind="something-new")) == "other"
+
+
+@pytest.mark.parametrize("claim", [{"token_use": "delegation"}, {"aud": "apmt-v1"},
+                                   {"agent_slugs": ["x"]}])
+def test_non_login_markers_are_not_user(ws_env, claim):
+    assert rm.identity_kind(login(**claim)) == "other"
+
+
+@pytest.mark.parametrize("memberships", [
+    None, [], "member", [None], ["owner"],
+    [{"workspace": "other", "role": "owner"}],
+    [{"workspace": WS, "role": "viewer"}], [{"workspace": WS}],
+    [{"workspace": WS, "role": "billing"}],
+    [{"workspace": WS, "role": "owner"}, {"workspace": WS, "role": "viewer"}],
+])
+def test_missing_or_wrong_membership_is_not_user(ws_env, memberships):
+    assert rm.identity_kind(login(memberships=memberships)) == "other"
+
+
+@pytest.mark.parametrize("claims", [
+    login(role="guest"), login(guest=True),
+    login(memberships=[{"workspace": WS, "role": "guest"}]),
+    login(memberships=[{"workspace": WS, "role": "owner"},
+                       {"workspace": "x", "role": "guest"}]),
+])
+def test_guest_shapes_are_never_user(ws_env, claims):
+    assert rm.identity_kind(claims) != "user"
+
+
+def test_unknown_shape_without_membership_is_not_user(ws_env):
+    # A future identity shape we cannot name has no membership for this
+    # workspace, so the allowlist refuses it instead of defaulting to user.
+    assert rm.identity_kind({"sub": "x", "kind": "visitor", "iat": IAT,
+                             "exp": IAT + DAY}) == "other"
+
+
+@pytest.mark.parametrize("over", [
+    {"exp": IAT + 3650 * DAY}, {"exp": None}, {"iat": None}, {"exp": IAT},
+    {"exp": IAT - 5}, {"exp": "x"}, {"exp": True}, {"exp": IAT + 367 * DAY},
+])
+def test_bad_lifetime_is_not_user(ws_env, over):
+    assert rm.identity_kind(login(**over)) == "other"
+
+
+def test_short_lived_login_and_boundary_are_user(ws_env):
+    assert rm.identity_kind(login(exp=IAT + 300)) == "user"
+    assert rm.identity_kind(login(exp=IAT + 366 * DAY)) == "user"
+
+
+def test_workspace_unset_is_never_user(monkeypatch):
+    monkeypatch.delenv("AW_WORKSPACE", raising=False)
+    assert rm.identity_kind(login()) == "other"
+    monkeypatch.setenv("AW_WORKSPACE", "  ")
+    assert rm.identity_kind(login()) == "other"
+
+
+def test_user_id_only_identity_is_never_user(ws_env):
+    c = login()
+    del c["sub"]
+    c["user_id"] = "11"
+    assert rm.identity_kind(c) == "other"
 
 
 # ---- proxy stamping / stripping ---------------------------------------
@@ -128,8 +221,8 @@ def test_client_supplied_internal_headers_never_reach_a_non_mounter(monkeypatch)
                     "x-aw-identity-sub": None, "x-aw-identity-email": None}
 
 
-def test_forged_headers_are_replaced_for_a_mounter(monkeypatch):
-    c = _client(monkeypatch, token="real-token", claims={"sub": "u1", "email": "u@x"})
+def test_forged_headers_are_replaced_for_a_mounter(monkeypatch, ws_env):
+    c = _client(monkeypatch, token="real-token", claims=login(sub="u1", email="u@x"))
     body = c.get("/api/apps/filesystem/x", headers=FORGED).json()
     assert body == {"x-aw-proxy-token": "real-token", "x-aw-identity-kind": "user",
                     "x-aw-identity-sub": "u1", "x-aw-identity-email": "u@x"}
@@ -138,22 +231,24 @@ def test_forged_headers_are_replaced_for_a_mounter(monkeypatch):
 @pytest.mark.parametrize(("claims", "kind"), [
     ({"sub": "workspace-api-key", "api_key": True}, "api_key"),
     ({"sub": "k", "scoped": True}, "scoped"),
-    ({"sub": "u1"}, "user"),
+    (login(sub="u1"), "user"),
+    (login(sub="u1", cred_kind="workspace_connector"), "connector"),
+    ({"sub": "u1"}, "other"),
     (None, "none"),
 ])
-def test_mounter_gets_kind_per_credential_class(monkeypatch, claims, kind):
+def test_mounter_gets_kind_per_credential_class(monkeypatch, ws_env, claims, kind):
     c = _client(monkeypatch, token="t", claims=claims)
     body = c.get("/api/apps/filesystem/x", headers={"x-aw-identity-kind": "user"}).json()
     assert body["x-aw-identity-kind"] == kind and body["x-aw-proxy-token"] == "t"
 
 
-def test_empty_token_stamps_nothing(monkeypatch):
-    c = _client(monkeypatch, token="", claims={"sub": "u1"})
+def test_empty_token_stamps_nothing(monkeypatch, ws_env):
+    c = _client(monkeypatch, token="", claims=login(sub="u1"))
     body = c.get("/api/apps/filesystem/x", headers=FORGED).json()
     assert body["x-aw-proxy-token"] is None and body["x-aw-identity-kind"] is None
 
 
-def test_end_to_end_through_identity_guard(monkeypatch):
+def test_end_to_end_through_identity_guard(monkeypatch, ws_env):
     """Real IdentityGuard claims: master key => api_key, JWT => user."""
     async def echo(request):
         return JSONResponse({"kind": request.headers.get("x-aw-identity-kind")})
@@ -164,13 +259,20 @@ def test_end_to_end_through_identity_guard(monkeypatch):
         self, *a, **{**kw, "transport": httpx.ASGITransport(app=upstream)}))
     import src.api.identity as identity
     monkeypatch.setattr(identity, "decode_identity_jwt",
-                        lambda t: {"sub": "u1"} if t == "good" else None)
+                        lambda t: {"good": login(sub="u1"),
+                                   "conn": login(sub="u1", cred_kind="workspace_connector"),
+                                   "stranger": login(sub="u1", memberships=[
+                                       {"workspace": "elsewhere", "role": "owner"}]),
+                                   }.get(t))
     proxy = ContainerReverseProxy("http://upstream", proxy_token=lambda: "t")
     c = TestClient(Starlette(routes=[
         Mount("/api/apps/filesystem", app=IdentityGuard(proxy, app_id="filesystem"))]))
     assert c.get("/api/apps/filesystem/x").status_code == 401
     r = c.get("/api/apps/filesystem/x", headers={"authorization": "Bearer good"})
     assert r.json() == {"kind": "user"}
+    for tok, want in (("conn", "connector"), ("stranger", "other")):
+        r = c.get("/api/apps/filesystem/x", headers={"authorization": f"Bearer {tok}"})
+        assert r.json() == {"kind": want}
 
 
 # ---- WebSocket path ------------------------------------------------------
