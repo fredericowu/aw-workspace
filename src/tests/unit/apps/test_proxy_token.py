@@ -171,3 +171,62 @@ def test_end_to_end_through_identity_guard(monkeypatch):
     assert c.get("/api/apps/filesystem/x").status_code == 401
     r = c.get("/api/apps/filesystem/x", headers={"authorization": "Bearer good"})
     assert r.json() == {"kind": "user"}
+
+
+# ---- WebSocket path ------------------------------------------------------
+
+
+def test_ws_connect_carries_core_headers_and_not_client_copies(monkeypatch):
+    import asyncio
+
+    import websockets
+
+    seen = {}
+
+    class _Up:
+        async def close(self): ...
+        def __aiter__(self): return self
+        async def __anext__(self): raise StopAsyncIteration
+
+    async def fake_connect(url, **kw):
+        seen.update(kw)
+        return _Up()
+
+    monkeypatch.setattr(websockets, "connect", fake_connect)
+    proxy = ContainerReverseProxy("http://up", proxy_token=lambda: "tok")
+    events = iter([{"type": "websocket.connect"}, {"type": "websocket.disconnect"}])
+
+    async def receive():
+        return next(events, {"type": "websocket.disconnect"})
+
+    async def send(m): ...
+
+    scope = {"type": "websocket", "path": "/ws", "root_path": "", "query_string": b"",
+             "headers": [(b"x-aw-proxy-token", b"forged"), (b"x-aw-identity-kind", b"user")],
+             "aw_identity": {"sub": "workspace-api-key", "api_key": True}}
+    asyncio.run(proxy(scope, receive, send))
+    hdrs = dict(seen["additional_headers"])
+    assert hdrs["x-aw-proxy-token"] == "tok" and hdrs["x-aw-identity-kind"] == "api_key"
+    assert "forged" not in hdrs.values()
+
+
+def test_ws_connect_without_token_adds_no_headers(monkeypatch):
+    import asyncio
+
+    import websockets
+
+    seen = {}
+
+    async def fake_connect(url, **kw):
+        seen.update(kw)
+        raise OSError("stop")
+
+    monkeypatch.setattr(websockets, "connect", fake_connect)
+    proxy = ContainerReverseProxy("http://up")
+
+    async def receive(): return {"type": "websocket.connect"}
+    async def send(m): ...
+
+    asyncio.run(proxy({"type": "websocket", "path": "/", "root_path": "", "query_string": b"",
+                       "headers": [(b"x-aw-proxy-token", b"forged")]}, receive, send))
+    assert seen["additional_headers"] is None
