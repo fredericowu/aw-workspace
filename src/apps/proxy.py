@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from typing import Callable
 
 from starlette.types import Receive, Scope, Send
 
@@ -35,6 +36,9 @@ _HOP_BY_HOP = {
 _INTERNAL_HEADERS = {
     b"x-aw-identity-sub",
     b"x-aw-identity-email",
+    # Stamped by core only; a client-supplied copy must never reach an app.
+    b"x-aw-identity-kind",
+    b"x-aw-proxy-token",
 }
 
 # Content types we refuse to let a browser cache on its own recognisance.
@@ -86,8 +90,11 @@ def _cache_control_override(headers) -> bytes | None:
 class ContainerReverseProxy:
     """Forward HTTP + WebSocket to a Tier-2 container's ``base_url``."""
 
-    def __init__(self, base_url: str) -> None:
+    def __init__(self, base_url: str, proxy_token: "Callable[[], str] | None" = None) -> None:
         self.base_url = base_url.rstrip("/")
+        # Mounter apps only: returns the per-app token proving the request
+        # came through core. ``None`` (every other app) stamps nothing.
+        self._proxy_token = proxy_token
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
@@ -166,6 +173,13 @@ class ContainerReverseProxy:
                 headers.append(("x-aw-identity-sub", str(sub)))
             if email:
                 headers.append(("x-aw-identity-email", str(email)))
+        if self._proxy_token is not None:
+            from src.apps import remote_mounts
+            token = self._proxy_token()
+            if token:
+                headers.append((remote_mounts.PROXY_TOKEN_HEADER, token))
+                headers.append((remote_mounts.IDENTITY_KIND_HEADER,
+                                remote_mounts.identity_kind(identity)))
         url = self._target(scope)
         try:
             async with httpx.AsyncClient(timeout=None) as client:
