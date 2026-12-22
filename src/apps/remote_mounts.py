@@ -21,6 +21,7 @@ from __future__ import annotations
 import errno
 import logging
 import os
+import secrets
 import threading
 from typing import Any
 
@@ -38,6 +39,11 @@ MOUNTER_CAPABILITY = "host:device-fuse"
 VOLUME_CAPABILITY = "fs:workspace-data"
 MOUNTER_BIND_MODE = "rw,rshared"
 SUBSCRIBER_BIND_MODE = "ro,rslave"
+
+#: Env var carrying the per-app proxy token into the mounter's main container.
+PROXY_TOKEN_ENV = "AW_APP_PROXY_TOKEN"
+PROXY_TOKEN_HEADER = "x-aw-proxy-token"
+IDENTITY_KIND_HEADER = "x-aw-identity-kind"
 
 VAULT_KEY_ENV = "AW_VAULT_KEY"
 VAULT_URL_ENV = "AW_VAULT_URL"
@@ -208,6 +214,85 @@ def vault_env(app_id: str, workspace_host: str, port: int) -> dict[str, str]:
         return {}
     return {VAULT_KEY_ENV: token,
             VAULT_URL_ENV: f"http://{workspace_host}:{port}/api/apps/secrets"}
+
+
+# ---- proxy token -------------------------------------------------------
+#
+# Proof that a request reached the mounter THROUGH core's IdentityGuard +
+# reverse proxy rather than by dialling the container on the shared app
+# network. Random, independent of every workspace credential (never derived
+# from the workspace API key), held only in the 0600 secrets dir and in the
+# mounter's own container env.
+
+
+def _proxy_token_path(app_id: str) -> str:
+    return os.path.join(paths.secrets_dir(), f"{app_id}.proxy-token")
+
+
+def read_proxy_token(app_id: str) -> str:
+    """The app's current proxy token, or ``""`` (none issued / unreadable)."""
+    try:
+        with open(_proxy_token_path(app_id), encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def ensure_proxy_token(app_id: str) -> str:
+    """Mint (once) and return the app's proxy token; ``""`` on failure.
+
+    Stable across restarts and safe under concurrent workers: creation is
+    ``O_EXCL`` on a temp file published with ``link`` (fails if it already
+    exists), so exactly one token wins and every worker reads that one.
+    """
+    existing = read_proxy_token(app_id)
+    if existing:
+        return existing
+    path = _proxy_token_path(app_id)
+    tmp = f"{path}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(secrets.token_urlsafe(48))
+        try:
+            os.link(tmp, path)  # atomic; loses cleanly to a concurrent winner
+        except FileExistsError:
+            pass
+        finally:
+            os.remove(tmp)
+        return read_proxy_token(app_id)
+    except Exception:  # noqa: BLE001
+        log.exception("apps: could not provision a proxy token for %s", app_id)
+        return ""
+
+
+def revoke_proxy_token(app_id: str) -> None:
+    """Uninstall: forget the token. Idempotent."""
+    try:
+        os.remove(_proxy_token_path(app_id))
+    except FileNotFoundError:
+        pass
+    except OSError:
+        log.exception("apps: could not remove the proxy token of %s", app_id)
+
+
+def proxy_env(app_id: str) -> dict[str, str]:
+    token = ensure_proxy_token(app_id)
+    return {PROXY_TOKEN_ENV: token} if token else {}
+
+
+def identity_kind(claims: dict | None) -> str:
+    """Credential class of the verified caller: ``user`` / ``api_key`` /
+    ``scoped`` / ``guest``, or ``none`` when core verified no identity."""
+    if not claims:
+        return "none"
+    if claims.get("scoped"):
+        return "scoped"
+    if claims.get("api_key"):
+        return "api_key"
+    if claims.get("guest") or str(claims.get("role") or "").lower() == "guest":
+        return "guest"
+    return "user" if (claims.get("sub") or claims.get("user_id")) else "none"
 
 
 # ---- audience + doctor -------------------------------------------------

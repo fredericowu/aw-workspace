@@ -1494,3 +1494,47 @@ def test_unknown_host_power_grant_fails_at_register():
     sup = ContainerSupervisor(socket="/dev/null", client=_FakeDocker())
     with pytest.raises(Exception, match="unknown host power grant"):
         sup.register("app", "img", 8080, host_power=("webcam",))
+
+
+# ---- mounter proxy token (card 43d5bf3b-9510-8116) --------------------------
+
+
+def _mounter_pkg(tmp_path, *, mounter: bool):
+    extra = {"sidecars": [{"name": "side", "image": "busybox"}]}
+    if mounter:
+        extra["volumes"] = [{"source": "$AW_REMOTE_MOUNTS_ROOT",
+                             "target": "/remote-mounts", "mode": "rw"}]
+    return _write_container_app(
+        tmp_path, perms=["containers:manage", "fs:workspace-data"], runtime_extra=extra)
+
+
+@pytest.mark.parametrize("mounter", [True, False])
+def test_proxy_token_env_goes_to_the_mounter_main_container_only(tmp_path, monkeypatch, mounter):
+    from src.apps import remote_mounts
+
+    monkeypatch.setenv("AW_WORKSPACE_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv(remote_mounts.ROOT_ENV, raising=False)  # unsupported host
+    pkg = _mounter_pkg(tmp_path, mounter=mounter)
+
+    async def run():
+        rt = AppRuntime(FastAPI(), journal=ActionJournal(), guard_identity=False)
+        fake = _FakeDocker()
+        rt.containers = ContainerSupervisor(socket="/dev/null", client=fake)
+        # Granted without host:device-fuse: the declared root bind is refused
+        # for a non-signed app, so use signed=True with the cap granted.
+        await rt.load(pkg, granted_permissions=["containers:manage", "fs:workspace-data",
+                                                "host:device-fuse"], signed=True)
+        main = next(c for c in fake.run_calls if c["name"] == "aw-app-browser")
+        side = next(c for c in fake.run_calls if c["name"] != "aw-app-browser")
+        env = remote_mounts.PROXY_TOKEN_ENV
+        if mounter:
+            tok = remote_mounts.read_proxy_token("browser")
+            assert tok and main["environment"][env] == tok
+        else:
+            assert env not in main["environment"]
+            assert remote_mounts.read_proxy_token("browser") == ""
+        assert env not in side["environment"]
+        await rt.unload("browser", purge_secrets=True)
+        assert remote_mounts.read_proxy_token("browser") == ""
+
+    _async(run())

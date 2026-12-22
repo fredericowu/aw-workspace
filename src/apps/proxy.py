@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from typing import Callable
 
 from starlette.types import Receive, Scope, Send
 
@@ -35,6 +36,9 @@ _HOP_BY_HOP = {
 _INTERNAL_HEADERS = {
     b"x-aw-identity-sub",
     b"x-aw-identity-email",
+    # Stamped by core only; a client-supplied copy must never reach an app.
+    b"x-aw-identity-kind",
+    b"x-aw-proxy-token",
 }
 
 # Content types we refuse to let a browser cache on its own recognisance.
@@ -86,8 +90,11 @@ def _cache_control_override(headers) -> bytes | None:
 class ContainerReverseProxy:
     """Forward HTTP + WebSocket to a Tier-2 container's ``base_url``."""
 
-    def __init__(self, base_url: str) -> None:
+    def __init__(self, base_url: str, proxy_token: "Callable[[], str] | None" = None) -> None:
         self.base_url = base_url.rstrip("/")
+        # Mounter apps only: returns the per-app token proving the request
+        # came through core. ``None`` (every other app) stamps nothing.
+        self._proxy_token = proxy_token
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
@@ -95,6 +102,28 @@ class ContainerReverseProxy:
         elif scope["type"] == "websocket":
             await self._ws(scope, receive, send)
         # lifespan and anything else: ignore (the host app owns lifespan).
+
+    def _core_headers(self, scope: Scope) -> list[tuple[str, str]]:
+        """Headers only core may set: verified identity, plus (mounter apps)
+        the proxy token and credential class. Shared by HTTP and WebSocket so
+        the two paths cannot drift."""
+        out: list[tuple[str, str]] = []
+        identity = scope.get("aw_identity") or {}
+        if identity:
+            sub = identity.get("sub") or identity.get("user_id") or ""
+            email = identity.get("email") or ""
+            if sub:
+                out.append(("x-aw-identity-sub", str(sub)))
+            if email:
+                out.append(("x-aw-identity-email", str(email)))
+        if self._proxy_token is not None:
+            from src.apps import remote_mounts
+            token = self._proxy_token()
+            if token:
+                out.append((remote_mounts.PROXY_TOKEN_HEADER, token))
+                out.append((remote_mounts.IDENTITY_KIND_HEADER,
+                            remote_mounts.identity_kind(identity)))
+        return out
 
     # ---- HTTP -----------------------------------------------------------
 
@@ -158,14 +187,7 @@ class ContainerReverseProxy:
         headers = [(k.decode("latin-1"), v.decode("latin-1"))
                    for k, v in scope.get("headers", [])
                    if k.lower() not in _HOP_BY_HOP and k.lower() not in _INTERNAL_HEADERS]
-        identity = scope.get("aw_identity") or {}
-        if identity:
-            sub = identity.get("sub") or identity.get("user_id") or ""
-            email = identity.get("email") or ""
-            if sub:
-                headers.append(("x-aw-identity-sub", str(sub)))
-            if email:
-                headers.append(("x-aw-identity-email", str(email)))
+        headers.extend(self._core_headers(scope))
         url = self._target(scope)
         try:
             async with httpx.AsyncClient(timeout=None) as client:
@@ -200,7 +222,9 @@ class ContainerReverseProxy:
         await receive()
         url = self._target(scope, ws=True)
         try:
-            upstream = await websockets.connect(url, open_timeout=10, max_size=None)
+            upstream = await websockets.connect(
+                url, open_timeout=10, max_size=None,
+                additional_headers=self._core_headers(scope) or None)
         except Exception as e:
             log.warning("apps: ws proxy to %s failed: %s", url, e)
             await send({"type": "websocket.close", "code": 1011})

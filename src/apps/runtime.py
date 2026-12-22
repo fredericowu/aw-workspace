@@ -1550,6 +1550,7 @@ class AppRuntime:
                 log.exception("apps: purging secrets for %s failed", slug)
             if remote_mounts.declares_mounter(loaded.manifest):
                 remote_mounts.revoke_vault_key(slug)
+                remote_mounts.revoke_proxy_token(slug)
             # Same "real uninstall, not an upgrade" test: drop the app's
             # recorded skill sources so the next materialize deletes what they
             # put in skills/. An upgrade must NOT, or every version bump would
@@ -1863,6 +1864,11 @@ class AppRuntime:
         # bind actually resolved: the key is limited to the secrets app's
         # read/request routes, never the master key. No key = the app cannot
         # fetch credentials = it cannot mount (safe direction).
+        if remote_mounts.declares_mounter(manifest):
+            # Proof-of-core token: independent of the root bind (the control
+            # API must be gated even on an Unsupported host). Main container
+            # only; sidecars and every other app get neither env nor header.
+            env.update(remote_mounts.proxy_env(slug))
         if (remote_mounts.declares_mounter(manifest)
                 and any(v.get("mode") == remote_mounts.MOUNTER_BIND_MODE
                         for v in volumes.values())):
@@ -1902,7 +1908,13 @@ class AppRuntime:
             proxy_key = (
                 self.containers.sidecar_key(slug, target) if target else slug
             )
-            proxy = ContainerReverseProxy(self.containers.base_url(proxy_key))
+            proxy = ContainerReverseProxy(
+                self.containers.base_url(proxy_key),
+                # Only the main container holds the token; a ui_sidecar target
+                # must never receive it.
+                proxy_token=((lambda: remote_mounts.read_proxy_token(slug))
+                             if remote_mounts.declares_mounter(manifest)
+                             and proxy_key == slug else None))
             self._attach_mount(loaded, proxy)
         except Exception:
             # residue-free failed load: drop the Mount + stop the container +
