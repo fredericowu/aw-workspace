@@ -39,8 +39,8 @@ So the order is:
 
 If you ran only step 3 and the deploy "succeeded" but the fix is not visible,
 this is the first thing to suspect: you redeployed the old image. One session
-did exactly that, watched it go green, and found the fix absent — *"rodei o
-deploy do aw-stack cedo demais, antes da imagem ser reconstruída"*. Check
+did exactly that, watched it go green, and found the fix absent — *"I ran the
+aw-stack deploy too early, before the image was rebuilt"*. Check
 which repo owns the Dockerfile for the service you changed before picking a
 workflow.
 

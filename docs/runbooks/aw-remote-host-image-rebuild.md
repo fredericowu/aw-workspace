@@ -260,7 +260,7 @@ if the code is already present and only the bootstrap needs to run, say so.
 **2.2 — The migration decision, and it is already made.** Do **not** copy the
 old graphroot to the new path. Copying ~46 GB within the same filesystem needs
 a transient ~92 GB that does not exist. Frederico authorized the re-pull
-explicitly (*"vamos considerar que cabe um pull completo"*). So: repoint, let
+explicitly (*"let's assume a full pull fits"*). So: repoint, let
 podman re-pull, restore the 47 MB volume from the Phase 0 backup.
 
 **2.3 — Confirm the new graphroot lands under `/home/aw-remote-host`**, i.e.
@@ -356,8 +356,8 @@ mandatory: it is the only list of what should come back.
 
 ## 8. `aw-vpn-hub` parity — what Frederico's requirement means, grounded
 
-He said: *"é importante ter o mesmo que o aw-vpn-hub fornece pra gente poder
-testar, ele é o importante."* Read against
+He said: *"it is important to have the same thing aw-vpn-hub provides so we can
+test, that is the important one."* Read against
 `repos/aw-stack/scripts/vpn-hub-entrypoint.sh`, that resolves into two
 requirements — and one reading I am rejecting.
 
@@ -422,8 +422,8 @@ the same ones, and they are cheap to copy:
 
 "The same thing aw-vpn-hub provides" could mean **the dialer should itself be a
 hub** (accept inbound peers). I do not think so: the whole feature is an
-*outbound client* ("conectar NordVPN"), an inbound server is a different
-product, and the sentence's own clause — *"pra gente poder testar"* — points at
+*outbound client* ("connect NordVPN"), an inbound server is a different
+product, and the sentence's own clause — *"so we can test"* — points at
 testing, not at capability. A + B are mutually consistent and both supported by
 the code; C is supported by neither.
 

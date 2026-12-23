@@ -44,21 +44,21 @@ def _get(path: str, timeout: float = 30.0, retry_status: bool = True):
         _out(_SERVER_HINT)
         return None
 
-#: Quanto esperar um install terminar, do lado do CLIENTE.
+#: How long to wait for an install to finish, on the CLIENT side.
 #:
-#: Era 180s, mais curto que a espera do SERVIDOR, o que tornava o timeout
-#: inevitável em vez de excepcional. ``CommandInstaller._run``
-#: (``src/apps/commands.py``) segura um flock global em volta de TODO script
-#: de instalador do workspace — apt/dpkg concorrentes corrompem — e espera
-#: por ele até ``DEFAULT_TIMEOUT`` (600s) + ``INSTALLER_LOCK_MARGIN_S``
-#: (120s). Isso é 720s por SCRIPT, e uma app como essentials roda uma dezena
-#: deles. O cliente desistia antes do servidor sequer parar de esperar.
+#: It used to be 180s, shorter than the SERVER's wait, which made the timeout
+#: inevitable instead of exceptional. ``CommandInstaller._run``
+#: (``src/apps/commands.py``) holds a global flock around EVERY installer
+#: script in the workspace — concurrent apt/dpkg corrupt — and waits for it
+#: up to ``DEFAULT_TIMEOUT`` (600s) + ``INSTALLER_LOCK_MARGIN_S`` (120s).
+#: That is 720s per SCRIPT, and an app like essentials runs about a dozen of
+#: them. The client gave up before the server even stopped waiting.
 #:
-#: Visto em 2026-10-09: ``marketplace update-all`` com 8 apps timed out em
-#: todas as 8. Não é um valor que possa ficar menor que o orçamento do
-#: servidor; se aquelas constantes subirem, esta precisa subir junto. Não são
-#: importadas daqui de propósito — ``src.apps.commands`` puxa a stack do
-#: FastAPI, e este CLI roda de um container irmão magro.
+#: Seen on 2026-10-09: ``marketplace update-all`` with 8 apps timed out on
+#: all 8. This cannot be a value smaller than the server's budget; if those
+#: constants go up, this one has to go up with them. They are deliberately
+#: not imported here — ``src.apps.commands`` pulls in the FastAPI stack, and
+#: this CLI runs from a slim sibling container.
 _POLL_TIMEOUT = float(os.environ.get("AW_MARKETPLACE_POLL_TIMEOUT_S", "1800"))
 
 # Always force a fresh fetch of the merged catalog. The server caches it behind
@@ -299,15 +299,15 @@ def _update_all() -> int:
     order = _dependency_order(outdated)
     _out(f"updating {len(order)} outdated app(s) in dependency order: {', '.join(order)}")
 
-    # Sequencial E com parada na primeira que não concluir. Os installers de
-    # TODAS as apps serializam num único flock global
-    # (``CommandInstaller._run``), então disparar a próxima enquanto a
-    # anterior ainda roda não paraleliza nada: só empilha na fila, deixa cada
-    # uma mais lenta e garante o timeout da seguinte. Foi exatamente a
-    # cascata vista em 2026-10-09, com as 8 apps "falhando" em sequência por
-    # causa da primeira. A ordem é de dependência, então seguir em frente
-    # depois de uma incompleta é pior ainda — instala o dependente antes da
-    # dependência.
+    # Sequential AND stop at the first one that does not complete. The
+    # installers of ALL apps serialize on a single global flock
+    # (``CommandInstaller._run``), so firing the next one while the previous
+    # is still running parallelizes nothing: it only piles onto the queue,
+    # slows each one down and guarantees the next one's timeout. That is
+    # exactly the cascade seen on 2026-10-09, with all 8 apps "failing" in
+    # sequence because of the first. The order is by dependency, so carrying
+    # on after an incomplete one is even worse — it installs the dependent
+    # before the dependency.
     done = 0
     stopped_at: str | None = None
     for i, slug in enumerate(order):
@@ -317,15 +317,15 @@ def _update_all() -> int:
         stopped_at = slug
         remaining = order[i + 1:]
         if remaining:
-            _out(f"parando aqui — {len(remaining)} app(s) não tentada(s): "
+            _out(f"stopping here — {len(remaining)} app(s) not attempted: "
                   f"{', '.join(remaining)}")
-            _out("  os installers de todas as apps compartilham um lock, "
-                  "então enfileirar as próximas agora só deixaria tudo mais "
-                  "lento. Rode de novo quando esta terminar.")
+            _out("  all apps' installers share one lock, so queueing "
+                  "the next ones now would only make everything slower. "
+                  "Run again when this one finishes.")
         break
 
     if stopped_at is not None:
-        _out(f"done — {done} de {len(order)} ok, parou em: {stopped_at}")
+        _out(f"done — {done} of {len(order)} ok, stopped at: {stopped_at}")
         return 1
     _out(f"done — all {len(order)} app(s) up to date")
     return 0
@@ -373,10 +373,10 @@ def _poll_until_done(app_id: str) -> bool:
                 _out(f"{app_id}: failed — {body.get('error')}")
                 return False
         time.sleep(_POLL_INTERVAL)
-    # NÃO é "falhou". O job vive no servidor e segue rodando depois que
-    # paramos de olhar — dizer o contrário fez um update-all inteiro parecer
-    # oito falhas quando na verdade era uma fila.
-    _out(f"{app_id}: ainda instalando depois de {_POLL_TIMEOUT:.0f}s — o job "
-          f"continua no servidor, parei só de acompanhar.")
-    _out(f"  acompanhe com: aw-workspace-cli marketplace info")
+    # NOT "failed". The job lives on the server and keeps running after we
+    # stop watching — saying otherwise made a whole update-all look like
+    # eight failures when it was really a queue.
+    _out(f"{app_id}: still installing after {_POLL_TIMEOUT:.0f}s — the job "
+          f"continues on the server, I only stopped watching.")
+    _out(f"  follow with: aw-workspace-cli marketplace info")
     return False

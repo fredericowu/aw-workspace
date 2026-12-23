@@ -463,7 +463,7 @@ async def test_connector_push_falls_web_ui_url_back_to_query_mcp_url_when_blank(
 
 @pytest.mark.asyncio
 async def test_connector_push_sends_empty_strings_when_nothing_resolved():
-    """Desligado must STOP the connector forwarding, not leave it shipping to
+    """Off must STOP the connector forwarding, not leave it shipping to
     whatever it was last told about."""
     post = AsyncMock(return_value=_connector_response(200, {"ok": True}))
     client = MagicMock()

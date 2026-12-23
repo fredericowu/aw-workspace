@@ -22,8 +22,8 @@ Found 2026-08-15 on aw-app-crispal, where it had been true since 14/08:
 reported it. The Android automation had been dead for a day and read exactly
 like a code regression.
 
-Frederico, 2026-08-15: *"eu quero que no delete, as configurações sejam
-mantidas … o delete de uma app deve deixar o data/ dela e o settings"*.
+Frederico, 2026-08-15: *"I want settings to be kept on delete
+… deleting an app should leave its data/ and its settings"*.
 
 The design
 ----------

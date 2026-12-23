@@ -1,26 +1,27 @@
 #!/usr/bin/env bash
-# Pré-provisiona na IMAGEM o que as apps do perfil instalariam em runtime.
+# Pre-provisions into the IMAGE what the profile's apps would install at runtime.
 #
-# Uso: bake.sh <perfil>    (chamado pelo Dockerfile, como root, antes do USER)
+# Usage: bake.sh <profile>    (called by the Dockerfile, as root, before USER)
 #
-# Lê image/baked.json — ver os comentários lá para a regra que decide o que
-# pode e o que não pode ser assado. Este script é só o executor; a política
-# vive no JSON, que é o ponto: trocar o conteúdo da imagem (ou criar um
-# perfil novo para um template de workspace) é editar dados, não shell.
+# Reads image/baked.json — see the comments there for the rule that decides
+# what can and cannot be baked. This script is only the executor; the policy
+# lives in the JSON, which is the point: changing the image contents (or
+# creating a new profile for a workspace template) means editing data, not
+# shell.
 #
-# Por que um script e não RUN inline no Dockerfile: um perfil é uma LISTA de
-# apps, e cada app traz pacotes, repositórios de terceiros e instaladores
-# que não são apt. Expressar isso em Dockerfile daria uma escada de RUN
-# condicionais impossível de ler, e tornaria "gerar a imagem X com as apps
-# A, B, C" uma edição de Dockerfile em vez de um build-arg.
+# Why a script and not an inline RUN in the Dockerfile: a profile is a LIST
+# of apps, and each app brings packages, third-party repositories and
+# non-apt installers. Expressing that in a Dockerfile would give an
+# unreadable ladder of conditional RUNs, and would make "build image X with
+# apps A, B, C" a Dockerfile edit instead of a build-arg.
 set -euo pipefail
 
-PROFILE="${1:?uso: bake.sh <perfil>}"
+PROFILE="${1:?usage: bake.sh <profile>}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MANIFEST="$HERE/baked.json"
 
-# python3 e não jq: a base é python:3.12-slim, então python3 está garantido
-# e jq seria um pacote a mais na imagem só para ler um arquivo de build.
+# python3 and not jq: the base is python:3.12-slim, so python3 is guaranteed
+# and jq would be an extra package in the image just to read a build file.
 read_manifest() { python3 -c "
 import json, sys
 m = json.load(open('$MANIFEST'))
@@ -32,18 +33,18 @@ import json
 m = json.load(open('$MANIFEST'))
 p = m['profiles'].get('$PROFILE')
 if p is None:
-    raise SystemExit('perfil desconhecido: $PROFILE — conhecidos: ' + ', '.join(m['profiles']))
+    raise SystemExit('unknown profile: $PROFILE — known: ' + ', '.join(m['profiles']))
 missing = [a for a in p if a not in m['apps']]
 if missing:
-    raise SystemExit('perfil $PROFILE cita apps sem entrada em \"apps\": ' + ', '.join(missing))
+    raise SystemExit('profile $PROFILE lists apps with no entry in \"apps\": ' + ', '.join(missing))
 print(' '.join(p))
 ")
 
-echo "bake: perfil '$PROFILE' -> $apps"
+echo "bake: profile '$PROFILE' -> $apps"
 
 export DEBIAN_FRONTEND=noninteractive
 
-# ---- repositórios de terceiros, uma vez cada, antes de qualquer install ----
+# ---- third-party repositories, once each, before any install ----
 repos=$(python3 -c "
 import json
 m = json.load(open('$MANIFEST'))
@@ -66,11 +67,11 @@ for k in ('key_url','keyring','list','repo'):
     print(f'{k.upper()}={shlex.quote(m[k])}')
 print('ARMORED=' + ('1' if m['key_is_armored'] else '0'))
 ")"
-    echo "bake: repo apt '$r'"
+    echo "bake: apt repo '$r'"
     install -d -m 0755 "$(dirname "$KEYRING")"
-    # A chave do GitHub já vem binária; a do Google vem ASCII-armored e
-    # precisa de --dearmor. Errar isso dá "NO_PUBKEY" só no apt-get update
-    # seguinte, que é longe o bastante para confundir.
+    # GitHub's key is already binary; Google's is ASCII-armored and needs
+    # --dearmor. Getting this wrong only shows up as "NO_PUBKEY" on the next
+    # apt-get update, which is far enough away to be confusing.
     if [ "$ARMORED" = "1" ]; then
       curl -fsSL "$KEY_URL" | gpg --dearmor | tee "$KEYRING" >/dev/null
     else
@@ -81,7 +82,7 @@ print('ARMORED=' + ('1' if m['key_is_armored'] else '0'))
   done
 fi
 
-# ---- pacotes apt, num único install para resolver dependências de uma vez --
+# ---- apt packages, in a single install so dependencies resolve at once ----
 packages=$(python3 -c "
 import json
 m = json.load(open('$MANIFEST'))
@@ -94,11 +95,11 @@ print(' '.join(out))
 if [ -n "${packages// /}" ]; then
   echo "bake: apt -> $packages"
   apt-get update -qq
-  # shellcheck disable=SC2086 — lista de pacotes, split é intencional
+  # shellcheck disable=SC2086 — package list, word splitting is intentional
   apt-get install -y --no-install-recommends $packages
 fi
 
-# ---- instaladores que não são apt -----------------------------------------
+# ---- non-apt installers ---------------------------------------------------
 installers=$(python3 -c "
 import json
 m = json.load(open('$MANIFEST'))
@@ -109,9 +110,9 @@ print(' '.join(out))
 for i in $installers; do
   case "$i" in
     awscli-v2)
-      # Os MESMOS --bin-dir/--install-dir que aw-app-aws/scripts/install_aws.sh
-      # usa. Instalar em outro lugar faria a guarda `command -v aws` falhar e o
-      # instalador rodar assim mesmo — o bake viraria peso morto.
+      # The SAME --bin-dir/--install-dir that aw-app-aws/scripts/install_aws.sh
+      # uses. Installing elsewhere would make the `command -v aws` guard fail
+      # and the installer run anyway — the bake would become dead weight.
       echo "bake: awscli v2"
       arch="$(uname -m)"; [ "$arch" = "arm64" ] && arch="aarch64"
       tmp="$(mktemp -d)"
@@ -122,11 +123,11 @@ for i in $installers; do
       rm -rf "$tmp"
       ;;
     *)
-      echo "bake: instalador desconhecido '$i'" >&2
+      echo "bake: unknown installer '$i'" >&2
       exit 1
       ;;
   esac
 done
 
 rm -rf /var/lib/apt/lists/*
-echo "bake: perfil '$PROFILE' concluído"
+echo "bake: profile '$PROFILE' done"

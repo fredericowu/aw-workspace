@@ -1,28 +1,28 @@
 {
   "$comment": [
-    "O que a IMAGEM do workspace pré-provisiona, por perfil.",
+    "What the workspace IMAGE pre-provisions, per profile.",
     "",
-    "REGRA QUE DEFINE ESTE ARQUIVO: só entra aqui o que vive na CAMADA DO",
-    "CONTAINER. Tudo sob /opt/aw-workspace é bind mount do host e a imagem",
-    "não o alcança — apps/ é explicitamente excluído do syncWorkspaceSource",
-    "(aw-remote-host), e .aw-workspace/ é estado de runtime. Logo:",
+    "THE RULE THAT DEFINES THIS FILE: only what lives in the CONTAINER LAYER",
+    "belongs here. Everything under /opt/aw-workspace is a host bind mount and",
+    "the image does not reach it — apps/ is explicitly excluded from",
+    "syncWorkspaceSource (aw-remote-host), and .aw-workspace/ is runtime state.",
+    "Therefore:",
     "",
-    "  apt, e binários soltos em /usr/local  -> ASSAR AQUI",
-    "  npm -g, venvs, bundles de app         -> NÃO assar: resolver com",
-    "                                           persistência (NVM_DIR,",
-    "                                           AW_BIN_DIR, .data no fetch)",
+    "  apt, and loose binaries in /usr/local  -> BAKE HERE",
+    "  npm -g, venvs, app bundles             -> DO NOT bake: resolve with",
+    "                                            persistence (NVM_DIR,",
+    "                                            AW_BIN_DIR, .data on fetch)",
     "",
-    "Por isso code-agent-clis e agents-platform-runners NÃO estão aqui: o",
-    "primeiro instala via npm -g dentro do NVM_DIR (que agora vive no host",
-    "mount, então a imagem não pode semeá-lo) e o segundo monta um venv sob",
-    "apps/<id>/.data. Assar qualquer um dos dois seria trabalho jogado fora",
-    "no primeiro recreate.",
+    "That is why code-agent-clis and agents-platform-runners are NOT here: the",
+    "first installs via npm -g inside NVM_DIR (which now lives on the host",
+    "mount, so the image cannot seed it) and the second mounts a venv under",
+    "apps/<id>/.data. Baking either would be wasted work on the first recreate.",
     "",
-    "CADA ENTRADA PRECISA CASAR COM A GUARDA DO INSTALADOR DA APP. Os scripts",
-    "abrem com 'if command -v X; then exit 0'. Se a imagem instalar um X que a",
-    "guarda não reconheça (nome errado, versão diferente da pinada), a guarda",
-    "falha, o instalador roda assim mesmo e o bake vira peso morto silencioso.",
-    "test_baked_manifest.py cobre o lado estrutural disso."
+    "EACH ENTRY MUST MATCH THE APP INSTALLER'S GUARD. The scripts open with",
+    "'if command -v X; then exit 0'. If the image installs an X the guard does",
+    "not recognise (wrong name, a version different from the pinned one), the",
+    "guard fails, the installer runs anyway and the bake becomes silent dead",
+    "weight. test_baked_manifest.py covers the structural side of this."
   ],
 
   "profiles": {
@@ -38,28 +38,28 @@
 
   "apps": {
     "essentials": {
-      "why": "vim/telnet/nc/ping ~30s cada, serializados atrás do lock global; jq/sqlite3 são ~1-2MB cada e agentes de terminal (codex/claude/agy) os usam direto (sqlite3 ausente quebrou uma sessão codex) — o fallback em runtime é install_jq.sh/install_sqlite3.sh da app essentials (aw-app-essentials#8)",
+      "why": "vim/telnet/nc/ping ~30s each, serialized behind the global lock; jq/sqlite3 are ~1-2MB each and terminal agents (codex/claude/agy) use them directly (a missing sqlite3 broke a codex session) — the runtime fallback is install_jq.sh/install_sqlite3.sh from the essentials app (aw-app-essentials#8)",
       "apt": ["vim", "jq", "sqlite3", "telnet", "netcat-openbsd", "iputils-ping"]
     },
     "git": {
-      "why": "gh não existe no Debian; o runtime paga apt-get update num repo de terceiro a cada recreate",
+      "why": "gh is not in Debian; at runtime every recreate pays an apt-get update against a third-party repo",
       "apt": ["gh"],
       "apt_repo": "github-cli"
     },
     "ssh": {
-      "why": "~30s cada",
+      "why": "~30s each",
       "apt": ["rsync", "openssh-client"]
     },
     "playwright-record": {
-      "why": "311s medidos por amostragem direta — o maior item de apt",
+      "why": "311s measured by direct sampling — the largest apt item",
       "apt": ["ffmpeg"]
     },
     "aws": {
-      "why": "133s. NÃO é apt: zip oficial awscli-exe, mesmo --bin-dir/--install-dir que install_aws.sh usa, senão a guarda 'command -v aws' não encontra",
+      "why": "133s. NOT apt: official awscli-exe zip, same --bin-dir/--install-dir that install_aws.sh uses, otherwise the 'command -v aws' guard does not find it",
       "installer": "awscli-v2"
     },
     "google-cloud": {
-      "why": "210s. ~1GB de imagem — decisão explícita de Frederico 2026-10-09 de aceitar o tamanho em troca do boot",
+      "why": "210s. ~1GB of image — explicit decision by Frederico 2026-10-09 to accept the size in exchange for boot time",
       "apt": ["google-cloud-cli"],
       "apt_repo": "google-cloud"
     }

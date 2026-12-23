@@ -171,7 +171,7 @@ def local_target() -> dict:
 def resolve(runtime) -> dict:
     """The effective config a caller (Settings UI, aw-backend) actually
     wants: current mode, whether Local is even choosable, and — unless
-    Desligado — the endpoint/key that mode resolves to right now.
+    Off — the endpoint/key that mode resolves to right now.
 
     Downgrades a stale ``local`` mode to ``off`` and persists that, per the
     module docstring, whenever the app has disappeared since it was set.
@@ -190,7 +190,7 @@ def resolve(runtime) -> dict:
         _save(stored)
         warning = (
             "aw-app-signoz was uninstalled — Observability mode reset to "
-            "Desligado (was Local)."
+            "Off (was Local)."
         )
         log.warning("observability: local mode stale (app not installed), reset to off")
 
@@ -346,7 +346,7 @@ async def _push_connector_config(resolved: dict | None) -> dict:
     like any other caller instead of bypassing the gate.
 
     A ``None``/empty destination pushes EMPTY strings, deliberately: the
-    connector must stop forwarding when this workspace is set to Desligado,
+    connector must stop forwarding when this workspace is set to Off,
     not keep shipping to the last place it was told about. Its schema
     defaults are empty for the same reason. Same for the query read-path
     fields (design §11) — ``resolved`` only ever carries them for a

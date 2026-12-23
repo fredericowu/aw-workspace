@@ -2038,8 +2038,8 @@ class AppRuntime:
         ``paths.repos_dir()`` (``/opt/aw-workspace/repos`` — where a workspace
         terminal clones repos for general dev work) read-only, so an app can
         read something already checked out there instead of needing its own
-        redundant clone (Frederico, 2026-08-05: "eu quero apontar uma pasta e
-        ele mapear" — kb should be able to map a repo already present in the
+        redundant clone (Frederico, 2026-08-05: "I want to point at a folder and
+        have it mapped" — kb should be able to map a repo already present in the
         workspace's own repos/ dir, not be forced through its own git clone).
         ``$AW_MCP_JSON`` mounts ONLY the workspace's root
         ``.mcp.json`` file (never a wider host path) read-write, so an app that
@@ -2305,8 +2305,8 @@ class AppRuntime:
                 # workspace .env, every app's data dir) at once. Only ever
                 # justified for an app whose entire job is to be the user's
                 # workspace — aw-app-code-server, whose window is a VS Code
-                # rooted at it (Frederico 2026-08-22: "faz o Code Server abrir
-                # por padrão o /opt/aw-workspace"). Anything that needs one
+                # rooted at it (Frederico 2026-08-22: "make Code Server open
+                # /opt/aw-workspace by default"). Anything that needs one
                 # subtree should keep declaring the narrow placeholder that
                 # names it; this one is not a convenience.
                 #

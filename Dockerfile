@@ -1,5 +1,5 @@
-# aw-workspace — imagem slim, data plane de um único workspace.
-# Sem CLIs de agente, sem docker socket, sem build de frontend.
+# aw-workspace — slim image, data plane of a single workspace.
+# No agent CLIs, no docker socket, no frontend build.
 FROM python:3.12-slim
 
 ARG AW_WORKSPACE_VERSION=dev
