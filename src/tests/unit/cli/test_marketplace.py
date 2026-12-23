@@ -188,7 +188,7 @@ def test_poll_gives_up_only_at_the_deadline(monkeypatch, fast, capsys):
     monkeypatch.setattr(marketplace_mod.local_client, "request", boom)
     monkeypatch.setattr(marketplace_mod, "_POLL_TIMEOUT", 0.05)
     assert marketplace_mod._poll_until_done("git") is False
-    assert "continua no servidor" in capsys.readouterr().out
+    assert "continues on the server" in capsys.readouterr().out
 
 
 def test_poll_failed_state_unchanged(monkeypatch, fast, capsys):

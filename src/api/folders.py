@@ -8,12 +8,12 @@ plain directory that isn't a checkout under ``repos/`` — ``docs/``, a nested
 subdirectory of one repo, a host path bind-mounted into the workspace — had no
 way in.
 
-That's the "amarração por repositório" this module removes, restoring what the
+That's the "per-repository binding" this module removes, restoring what the
 ``agentic-workspace`` monolith did with ``knowledge_base.map_paths`` in
 ``aw.json``: an arbitrary list of paths, each mapped by name, no git anywhere in
-the resolution path (Frederico, 2026-08-08: *"preciso poder mapear pastas …
-sem amarracao por repositório"*; the 2026-08-05 ``$AW_WORKSPACE_REPOS`` volume
-was the half-step — "eu quero apontar uma pasta e ele mapear" — that only
+the resolution path (Frederico, 2026-08-08: *"I need to be able to map folders …
+without per-repository binding"*; the 2026-08-05 ``$AW_WORKSPACE_REPOS`` volume
+was the half-step — "I want to point at a folder and have it mapped" — that only
 covered folders that happened to live under ``repos/``).
 
 Model

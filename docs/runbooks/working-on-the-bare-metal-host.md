@@ -98,8 +98,8 @@ snapshot; anything dockerd added or removed in the window between snapshot
 and restore is silently reverted, and a live NAT rule for a *different,
 healthy* container can disappear mid-restore.
 
-> Usei `iptables -D` em laço e **não** `iptables-restore`. O restore troca a
-> tabela inteira, e o docker escreve nessas tabelas o tempo todo.
+> I used `iptables -D` in a loop and **not** `iptables-restore`. The restore
+> swaps the whole table, and docker writes to those tables all the time.
 
 ### The safe procedure
 

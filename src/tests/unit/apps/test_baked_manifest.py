@@ -1,18 +1,19 @@
-"""image/baked.json — o manifesto do que a IMAGEM pré-provisiona.
+"""image/baked.json — the manifest of what the IMAGE pre-provisions.
 
-Cobre o que dá para checar sem as apps instaladas: que todo perfil cita apps
-declaradas, que todo repo apt referenciado existe, e que todo instalador
-não-apt é um que o bake.sh sabe executar. Um erro em qualquer um desses só
-apareceria no build da imagem — multi-arch, ~30min — e o build é longe
-demais do erro para ser um bom lugar de descobrir.
+Covers what can be checked without the apps installed: that every profile
+cites declared apps, that every referenced apt repo exists, and that every
+non-apt installer is one bake.sh knows how to run. An error in any of these
+would only show up in the image build — multi-arch, ~30min — and the build
+is too far from the error to be a good place to discover it.
 
-O QUE ESTE ARQUIVO **NÃO** COBRE, e o modo de falha que fica em aberto: se a
-imagem instalar algo que a guarda do instalador da app não reconheça (nome
-diferente, versão diferente da que o script pina), a guarda falha, o
-instalador roda em runtime assim mesmo, e o bake vira peso morto SILENCIOSO
-— ninguém percebe, o boot só continua lento. Fechar isso exige comparar o
-manifesto com os scripts reais das apps, que não estão no repo do workspace
-(vêm de release). Ver o desenho em docs/knowledge_base.
+WHAT THIS FILE DOES **NOT** COVER, and the failure mode that stays open: if
+the image installs something the app installer's guard does not recognise
+(different name, different version from the one the script pins), the guard
+fails, the installer runs at runtime anyway, and the bake becomes SILENT dead
+weight — nobody notices, boot just stays slow. Closing this requires
+comparing the manifest with the apps' real scripts, which are not in the
+workspace repo (they come from a release). See the design in
+docs/knowledge_base.
 """
 from __future__ import annotations
 
@@ -23,9 +24,9 @@ import pytest
 
 MANIFEST = pathlib.Path(__file__).resolve().parents[4] / "image" / "baked.json"
 
-#: Os instaladores não-apt que image/bake.sh implementa. Manter em sincronia
-#: com o `case "$i" in` de lá — um nome aqui que o bake.sh não conhece falha
-#: o build com "instalador desconhecido".
+#: The non-apt installers that image/bake.sh implements. Keep in sync with
+#: the `case "$i" in` there — a name here that bake.sh does not know fails
+#: the build with "unknown installer".
 KNOWN_INSTALLERS = {"awscli-v2"}
 
 
@@ -35,13 +36,13 @@ def manifest() -> dict:
 
 
 def test_manifest_exists_where_the_dockerfile_copies_it():
-    assert MANIFEST.is_file(), f"{MANIFEST} não existe — o Dockerfile faz COPY image/"
+    assert MANIFEST.is_file(), f"{MANIFEST} does not exist — the Dockerfile does COPY image/"
 
 
 def test_every_profile_cites_declared_apps(manifest):
     for profile, apps in manifest["profiles"].items():
         unknown = [a for a in apps if a not in manifest["apps"]]
-        assert not unknown, f"perfil {profile!r} cita apps sem entrada em 'apps': {unknown}"
+        assert not unknown, f"profile {profile!r} cites apps with no entry in 'apps': {unknown}"
 
 
 def test_there_is_a_default_profile(manifest):
@@ -55,18 +56,18 @@ def test_every_apt_repo_referenced_is_declared(manifest):
         repo = spec.get("apt_repo")
         if repo is not None:
             assert repo in manifest["apt_repos"], (
-                f"app {app!r} referencia o repo apt {repo!r}, que não está em 'apt_repos'"
+                f"app {app!r} references apt repo {repo!r}, which is not in 'apt_repos'"
             )
 
 
 def test_every_apt_repo_has_the_fields_bake_sh_reads(manifest):
     for name, repo in manifest["apt_repos"].items():
         for field in ("key_url", "keyring", "list", "repo", "key_is_armored"):
-            assert field in repo, f"repo apt {name!r} sem o campo {field!r}"
+            assert field in repo, f"apt repo {name!r} is missing field {field!r}"
         assert isinstance(repo["key_is_armored"], bool), (
-            f"repo apt {name!r}: key_is_armored decide entre `gpg --dearmor` e "
-            "gravar a chave direto; errar isso só aparece como NO_PUBKEY no "
-            "apt-get update seguinte"
+            f"apt repo {name!r}: key_is_armored decides between `gpg --dearmor` and "
+            "writing the key directly; getting it wrong only shows up as "
+            "NO_PUBKEY on the next apt-get update"
         )
 
 
@@ -75,39 +76,39 @@ def test_every_installer_is_one_bake_sh_implements(manifest):
         inst = spec.get("installer")
         if inst is not None:
             assert inst in KNOWN_INSTALLERS, (
-                f"app {app!r} pede o instalador {inst!r}, que image/bake.sh não "
-                f"implementa (conhecidos: {sorted(KNOWN_INSTALLERS)})"
+                f"app {app!r} asks for installer {inst!r}, which image/bake.sh does not "
+                f"implement (known: {sorted(KNOWN_INSTALLERS)})"
             )
 
 
 def test_every_app_declares_something_to_install(manifest):
-    """Uma entrada sem `apt` nem `installer` é ruído: ela não faz nada e
-    sugere, falsamente, que aquela app está coberta pela imagem."""
+    """An entry with neither `apt` nor `installer` is noise: it does nothing and
+    falsely suggests that app is covered by the image."""
     for app, spec in manifest["apps"].items():
         assert spec.get("apt") or spec.get("installer"), (
-            f"app {app!r} não declara nem 'apt' nem 'installer'"
+            f"app {app!r} declares neither 'apt' nor 'installer'"
         )
 
 
 def test_every_app_says_why_it_is_worth_baking(manifest):
-    """A lista precisa resistir a virar acúmulo. Cada entrada custa tamanho
-    de imagem, então cada uma tem que carregar o custo medido que justifica
-    estar ali — foi assim que awscli e gcloud viraram decisão explícita e
-    não default."""
+    """The list has to resist turning into a pile. Each entry costs image
+    size, so each one must carry the measured cost that justifies it being
+    there — that is how awscli and gcloud became an explicit decision and
+    not a default."""
     for app, spec in manifest["apps"].items():
         why = spec.get("why", "")
-        assert why.strip(), f"app {app!r} sem 'why' — qual custo medido justifica assar isso?"
+        assert why.strip(), f"app {app!r} has no 'why' — what measured cost justifies baking this?"
 
 
 def test_nothing_host_mounted_is_declared_bakeable(manifest):
-    """A regra que define o arquivo: a imagem só alcança a camada do
-    container. Qualquer caminho sob /opt/aw-workspace é bind mount do host —
-    apps/ é excluído do syncWorkspaceSource, .aw-workspace/ é estado de
-    runtime — então declarar algo de lá aqui seria trabalho jogado fora no
-    primeiro recreate."""
+    """The rule that defines the file: the image only reaches the container
+    layer. Any path under /opt/aw-workspace is a host bind mount —
+    apps/ is excluded from syncWorkspaceSource, .aw-workspace/ is runtime
+    state — so declaring something from there here would be wasted work on
+    the first recreate."""
     blob = json.dumps({k: v for k, v in manifest["apps"].items()})
     for forbidden in ("/opt/aw-workspace/apps", ".aw-workspace/", "npm install -g"):
         assert forbidden not in blob, (
-            f"manifesto declara {forbidden!r}, que vive no host mount (ou vai "
-            "para ele) e não pode ser assado na imagem"
+            f"manifest declares {forbidden!r}, which lives on the host mount (or goes "
+            "to it) and cannot be baked into the image"
         )

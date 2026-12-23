@@ -4,7 +4,7 @@
 The host is trixie + podman 5.4.2 today; §5's window is spent. See
 [§9](#9-what-actually-happened) for what the execution did that this plan did not
 predict, and for the one piece of follow-up it left open (now also closed).
-**Authorized by:** Frederico, Telegram 2026-09-08 (*"sim, vamos que vamos, para não, segue até o fim"*).
+**Authorized by:** Frederico, Telegram 2026-09-08 (*"yes, let's go, don't stop, carry on until the end"*).
 **Card:** `3d25bf3b-9510-8156-a87a-f337960a2b36` — Architect rounds 1–3 live in its comments; this
 document is round 4 and supersedes their Phase-B section only.
 **Companion:** [`aw-remote-host-image-rebuild.md`](./aw-remote-host-image-rebuild.md) — **that
@@ -350,7 +350,7 @@ feature. Three blockers were re-measured on 2026-09-07 and all persist:
 dialer design change and is not addressed by any version of podman.** Designing it against a host
 that cannot run the verb is guesswork; it should be a separate round once §5.2 step 12 passes.
 
-**Whether "até o fim" includes that dialer rewrite is Frederico's call, not the Architect's.**
+**Whether "until the end" includes that dialer rewrite is Frederico's call, not the Architect's.**
 
 ---
 

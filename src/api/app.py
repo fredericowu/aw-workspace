@@ -904,7 +904,7 @@ def create_app() -> FastAPI:
     # src/api/folders.py.
     register_folder_routes(app)
 
-    # Observability: where this workspace sends OTLP telemetry (Desligado /
+    # Observability: where this workspace sends OTLP telemetry (Off /
     # Local auto-detected via aw-app-signoz / Custom endpoint+key). See
     # src/api/observability.py.
     register_observability_routes(app)

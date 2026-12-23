@@ -14,8 +14,8 @@ since activation is idempotent and re-runs):
 * no task with that name exists            → created
 
 That's the whole rule, and the identity key is the **name**, not a synthetic
-id (Frederico, 2026-08-12: *"podemos nos guiar pelo nome … se não existir,
-cria, se existir - não atualiza, deixa o que existe lá"*). The reasoning is
+id (Frederico, 2026-08-12: *"we can go by the name … if it does not exist,
+create it, if it exists - do not update, leave what is there"*). The reasoning is
 that a schedule is something a user tunes — they disable it, move it an hour
 later, change the command — and an app re-asserting its own version on every
 boot would silently undo that. Matching on name also means a task the user

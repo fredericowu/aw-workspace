@@ -1,6 +1,6 @@
-# aw-workspace — um container por workspace, mesma netns do aw-sandbox
-# (alcança o Postgres compartilhado em 127.0.0.1). AW_WORKSPACE/
-# AW_WORKSPACE_SCHEMA identificam qual schema este processo enxerga.
+# aw-workspace — one container per workspace, same netns as aw-sandbox
+# (reaches the shared Postgres on 127.0.0.1). AW_WORKSPACE/
+# AW_WORKSPACE_SCHEMA identify which schema this process sees.
 services:
   aw-workspace:
     build: .
