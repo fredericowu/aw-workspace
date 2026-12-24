@@ -115,3 +115,23 @@ def test_start_creates_the_container_on_the_create_client(sup):
     sup.start("kb")
 
     assert _FakeClient.create_timeouts == [120]
+
+
+def test_stop_uses_the_long_timeout_client_not_the_status_cap(sup):
+    """``restart dj`` / ``stop dj`` 500: ``remove(force=True)`` waits out the
+    container's SIGTERM grace period (10s) in one request, which the 10s status
+    cap turns into a ReadTimeout while the engine still removes the container.
+    """
+    used: list[int] = []
+
+    orig_get = _FakeContainers.get
+
+    def get(self, name):
+        used.append(self._client.timeout)
+        return orig_get(self, name)
+
+    from unittest.mock import patch
+    sup.register("dj", image="x", port=1)
+    with patch.object(_FakeContainers, "get", get):
+        sup.stop("dj")
+    assert used == [120]

@@ -1383,7 +1383,14 @@ class ContainerSupervisor:
 
     def stop(self, app_id: str) -> dict:
         c = self._require(app_id)
-        client = self._docker()
+        # Not _docker(): ``remove(force=True)`` SIGTERMs the container and waits
+        # out its stop grace period (10s by default, then SIGKILL) inside ONE
+        # request. A container that does not exit on SIGTERM (dj) outlasts the
+        # 10s status-read cap, the client raises ReadTimeout (not a
+        # ContainerError, so the route answers a bare 500), yet the engine
+        # finishes the removal — the app ends up off with a 500 on stop and on
+        # the stop half of restart. Same family as ``_docker_for_create``.
+        client = self._docker_for_create()
         from docker.errors import NotFound
         try:
             obj = client.containers.get(c.name)
